@@ -1,4 +1,5 @@
-// isolation.json: the network allowlists and resource limits for --isolation container.
+// isolation.json: the network allowlists for --isolation container. Everything else about the
+// containers (hardening, resource limits, networks) is in docker/compose.yaml.
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { EvalSetupError } from "../engine/errors.js";
@@ -21,14 +22,6 @@ const configSchema = z
         always: z.array(hostPattern),
         /** Also reachable when network is true (or an { allow } list). */
         allow: z.array(hostPattern),
-      })
-      .strict(),
-    limits: z
-      .object({
-        cpus: z.number().positive(),
-        /** Docker's memory syntax: "4g", "512m". Swap is set to the same value (no swap). */
-        memory: z.string().regex(/^\d+[kmg]?$/i),
-        pids: z.number().int().positive(),
       })
       .strict(),
   })

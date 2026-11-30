@@ -1,0 +1,103 @@
+# The container environment for `npm run eval -- --isolation container`, in one place.
+#
+# The engine drives this file; you don't run it by hand. Per eval run it uses a project named
+# iointel-evals-<run id> (with the `unit` profile on) and runs:
+#   up -d egress-proxy                      the run's proxy and its two networks
+#   up -d --no-recreate --scale runner=N+1  a fresh container per unit (case x target x repeat),
+#                                           named <project>-runner-<n>; removed with `docker rm`
+#                                           when the unit is done
+#   down --volumes                          at the end of the run, or on Ctrl-C
+# Docker Desktop shows each eval run as one project, with its proxy and the units running now.
+# What happens inside a unit's container (copying files in and out, starting the agent, check
+# commands) is done with `docker exec` by src/sandbox/container-sandbox.ts.
+#
+# Variables the engine sets: EVAL_RUNNER_IMAGE (the runner image tag, a hash of this folder and the
+# agent CLI versions), CLAUDE_CODE_VERSION and CODEX_VERSION (the versions the installed SDKs
+# expect), and EVAL_RUN_ID / EVAL_RUN_PID / EVAL_RUN_HOST (labels for the leftover sweep).
+# Variables you may set, in evals/.env or the environment: EVAL_CPUS, EVAL_MEMORY and EVAL_PIDS,
+# the resource limits of each unit's container (defaults below; swap is capped at EVAL_MEMORY, so no swap).
+#
+# Which hosts a unit may reach is not set here: the proxy reads a per-container allowlist that the
+# engine builds from ../isolation.json and the case's `network` setting.
+
+x-hardening: &hardening
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pull_policy: never # built locally, never pulled
+
+x-labels: &labels
+  iointel-evals.run: ${EVAL_RUN_ID:?set by the eval engine}
+  iointel-evals.pid: ${EVAL_RUN_PID:?set by the eval engine}
+  iointel-evals.host: ${EVAL_RUN_HOST:?set by the eval engine}
+
+services:
+  # The only way out of the sandbox network. It allows ports 80 and 443 to allowlisted hosts and
+  # logs every request (proxy.mjs).
+  egress-proxy:
+    image: ${EVAL_RUNNER_IMAGE:?set by the eval engine}
+    build:
+      context: .
+      args:
+        CLAUDE_CODE_VERSION: ${CLAUDE_CODE_VERSION:?set by the eval engine}
+        CODEX_VERSION: ${CODEX_VERSION:?set by the eval engine}
+      labels:
+        iointel-evals.image: runner
+    <<: *hardening
+    entrypoint: [node, /opt/evals/proxy.mjs]
+    tmpfs: ["/tmp:rw,nosuid,size=64m"]
+    mem_limit: 256m
+    pids_limit: 256
+    labels:
+      <<: *labels
+      iointel-evals.role: proxy
+    networks:
+      sandbox: {} # reachable from the units as http://egress-proxy:3128
+      egress: {} # its own way out
+
+  # The template for each unit's container. The `unit` profile keeps `up` from starting one; the
+  # engine starts each with `compose run`. The image's entrypoint just sleeps: everything runs
+  # through `docker exec`.
+  runner:
+    image: ${EVAL_RUNNER_IMAGE:?set by the eval engine}
+    profiles: [unit]
+    <<: *hardening
+    tmpfs: ["/tmp:rw,exec,nosuid,size=1g"]
+    volumes:
+      - /home/node # a fresh home per container (removed with it)
+      - npm-cache:/home/node/.npm # shared by every run: npm's cache is content-addressed
+    cpus: ${EVAL_CPUS:-2}
+    mem_limit: ${EVAL_MEMORY:-4g}
+    memswap_limit: ${EVAL_MEMORY:-4g}
+    pids_limit: ${EVAL_PIDS:-1024}
+    environment:
+      HTTP_PROXY: http://egress-proxy:3128
+      HTTPS_PROXY: http://egress-proxy:3128
+      http_proxy: http://egress-proxy:3128
+      https_proxy: http://egress-proxy:3128
+      NO_PROXY: localhost,127.0.0.1
+      no_proxy: localhost,127.0.0.1
+      NODE_USE_ENV_PROXY: "1" # Node's own fetch ignores the proxy variables without it
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+      DISABLE_AUTOUPDATER: "1"
+      npm_config_update_notifier: "false"
+      npm_config_fund: "false"
+    labels:
+      <<: *labels
+      iointel-evals.role: unit
+    networks: [sandbox]
+
+networks:
+  # internal: no route to the internet. Units are only on this one, so the proxy is their only exit.
+  sandbox:
+    internal: true
+    labels: *labels
+  egress:
+    labels: *labels
+
+volumes:
+  # Created by the engine and kept across runs: `compose down --volumes` leaves external volumes alone.
+  npm-cache:
+    name: iointel-evals-npm-cache
+    external: true

@@ -30,10 +30,23 @@ const CONFIG: IsolationConfig = {
     always: ["api.anthropic.com", "registry.npmjs.org"],
     allow: ["github.com", "*.interop.io"],
   },
-  limits: { cpus: 2, memory: "4g", pids: 1024 },
 };
 const CONTEXT_DIR = path.resolve(import.meta.dirname, "..", "docker");
 const IP = "172.30.0.5";
+const PROJECT = "iointel-evals-abcd1234";
+/** How every compose call starts: this run's project, from evals/docker/compose.yaml. */
+const COMPOSE = [
+  "compose",
+  "--ansi",
+  "never",
+  "--file",
+  path.join(CONTEXT_DIR, "compose.yaml"),
+  "--project-name",
+  PROJECT,
+  "--profile",
+  "unit",
+];
+const UNIT_1 = `${PROJECT}-runner-1`;
 
 interface Call {
   readonly args: readonly string[];
@@ -50,6 +63,9 @@ class FakeDocker implements DockerCli {
   public proxyLog = "";
   public execCode = 0;
   public execDelayMs = 0;
+  /** The runner service's containers, as compose would name them. */
+  public runners: string[] = [];
+  private lastRunner = 0;
 
   public async run(
     args: readonly string[],
@@ -58,6 +74,7 @@ class FakeDocker implements DockerCli {
     this.calls.push({
       args,
       ...(options.input !== undefined ? { input: options.input } : {}),
+      ...(options.env ? { env: options.env } : {}),
     });
     const ok = (stdout = ""): DockerResult => ({ code: 0, stdout, stderr: "" });
     if (args[0] === "version")
@@ -67,6 +84,19 @@ class FakeDocker implements DockerCli {
     if (args[0] === "image" && args[1] === "inspect")
       return this.imageExists ? ok() : { code: 1, stdout: "", stderr: "" };
     if (args[0] === "inspect") return ok(`${IP}\n`);
+    if (args[0] === "compose" && args.includes("ps"))
+      return ok(this.runners.map((n) => `${n}\n`).join(""));
+    if (args[0] === "compose" && args.includes("--scale")) {
+      const want = Number(
+        String(args[args.indexOf("--scale") + 1]).split("=")[1],
+      );
+      await new Promise((r) => setTimeout(r, 5));
+      while (this.runners.length < want)
+        this.runners.push(`${PROJECT}-runner-${++this.lastRunner}`);
+      return ok();
+    }
+    if (args[0] === "rm")
+      this.runners = this.runners.filter((n) => !args.includes(n));
     if (args[0] === "ps" || (args[0] === "network" && args[1] === "ls"))
       return ok(this.leftovers);
     if (
@@ -120,6 +150,11 @@ class FakeDocker implements DockerCli {
   public find(...prefix: string[]): Call[] {
     return this.calls.filter((c) => prefix.every((p, i) => c.args[i] === p));
   }
+
+  /** compose calls on the run's project, by their subcommand (e.g. "up", "run", "down"). */
+  public compose(...sub: string[]): Call[] {
+    return this.find(...COMPOSE, ...sub);
+  }
 }
 
 async function sandbox(
@@ -160,39 +195,50 @@ describe("container sandbox: start", () => {
     await expect(s.start(["claude-code"])).rejects.toThrow("no token");
   });
 
-  it("builds the image only when its tag is missing, then starts the proxy on an internal network", async () => {
+  it("fails with a clear message when Docker Compose is missing", async () => {
+    const docker = new FakeDocker();
+    const run = docker.run.bind(docker);
+    docker.run = async (args, options) =>
+      args[0] === "compose" && args[1] === "version"
+        ? { code: 1, stdout: "", stderr: "'compose' is not a docker command" }
+        : run(args, options);
+    const { s } = await sandbox(docker);
+    await expect(s.start(["claude-code"])).rejects.toThrow(
+      /needs Docker Compose v2/,
+    );
+  });
+
+  it("builds the image with compose only when its tag is missing, then brings up the proxy", async () => {
     const docker = new FakeDocker();
     docker.imageExists = false;
     const { s } = await sandbox(docker);
     await s.start(["claude-code"]);
 
-    const build = docker.find("build")[0]!;
-    expect(build.args).toContain("CLAUDE_CODE_VERSION=1.0.0");
-    expect(build.args.at(-1)).toBe(CONTEXT_DIR);
-    expect(docker.find("network", "create")[0]!.args).toContain("--internal");
+    const build = docker.compose("build", "egress-proxy")[0]!;
+    expect(build.env).toMatchObject({
+      CLAUDE_CODE_VERSION: "1.0.0",
+      CODEX_VERSION: "0.1.0",
+      EVAL_RUNNER_IMAGE: expect.stringMatching(
+        /^iointel-evals-runner:[0-9a-f]{12}$/,
+      ),
+      EVAL_RUN_ID: "abcd1234",
+      EVAL_RUN_PID: String(process.pid),
+      EVAL_RUN_HOST: os.hostname(),
+    });
     expect(docker.find("volume", "create")[0]!.args).toContain(
       NPM_CACHE_VOLUME,
     );
-    const proxy = docker
-      .find("run")
-      .find((c) => c.args.includes("/opt/evals/proxy.mjs"))!;
-    expect(proxy.args).toEqual(
-      expect.arrayContaining(["--read-only", "--cap-drop", "ALL"]),
+    expect(docker.compose("up", "--detach", "egress-proxy")).toHaveLength(1);
+    const order = docker.calls.map((c) => c.args.join(" "));
+    expect(order.findIndex((a) => a.includes(" build "))).toBeLessThan(
+      order.findIndex((a) => a.includes(" up ")),
     );
-    expect(docker.find("network", "connect")[0]!.args).toEqual([
-      "network",
-      "connect",
-      "--alias",
-      "egress-proxy",
-      "iointel-evals-abcd1234",
-      "iointel-evals-abcd1234-proxy",
-    ]);
   });
 
   it("reuses an existing image", async () => {
     const { s, docker } = await sandbox();
     await s.start([]);
-    expect(docker.find("build")).toEqual([]);
+    expect(docker.compose("build")).toEqual([]);
   });
 
   it("removes only leftovers of dead runs on this machine", async () => {
@@ -226,37 +272,44 @@ describe("container sandbox: a run's box", () => {
     return { ...ctx, box };
   }
 
-  it("starts a hardened, limited runner container on the run's network", async () => {
+  it("starts each unit's container by scaling the runner service up by one", async () => {
     const { docker, box } = await openBox();
-    const run = docker
-      .find("run", "--detach")
-      .find((c) => c.args.includes("iointel-evals.role=unit"))!;
-    expect(run.args).toEqual(
-      expect.arrayContaining([
-        "--network",
-        "iointel-evals-abcd1234",
-        "--read-only",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-        "--cpus",
-        "2",
-        "--memory",
-        "4g",
-        "--memory-swap",
-        "4g",
-        "--pids-limit",
-        "1024",
-        "--env",
-        "HTTPS_PROXY=http://egress-proxy:3128",
-        "--label",
-        "iointel-evals.run=abcd1234",
-      ]),
-    );
-    expect(run.args.at(-1)).toMatch(/^iointel-evals-runner:[0-9a-f]{12}$/);
+    const up = docker.compose("up").find((c) => c.args.includes("runner"))!;
+    expect(up.args.slice(COMPOSE.length)).toEqual([
+      "up",
+      "--detach",
+      "--no-recreate",
+      "--no-deps",
+      "--scale",
+      "runner=1",
+      "runner",
+    ]);
+    expect(up.env?.EVAL_RUNNER_IMAGE).toMatch(/^iointel-evals-runner:/);
     expect(box.workdir).toBe("/home/node/project/work");
     expect(box.resolve("a/b.txt")).toBe("/home/node/project/work/a/b.txt");
+  });
+
+  it("gives units opened at the same time their own containers, and scales back as they close", async () => {
+    const { s, docker } = await sandbox();
+    await s.start([]);
+    const boxes = await Promise.all(
+      [1, 2, 3].map(() => s.open({ network: true })),
+    );
+    const scales = docker
+      .compose("up")
+      .flatMap((c) => c.args.filter((a) => a.startsWith("runner=")));
+    expect(scales).toEqual(["runner=1", "runner=2", "runner=3"]);
+    expect(docker.runners).toEqual([
+      UNIT_1,
+      `${PROJECT}-runner-2`,
+      `${PROJECT}-runner-3`,
+    ]);
+    await boxes[0]!.close();
+    expect(docker.runners).toHaveLength(2);
+    await s.open({ network: true });
+    expect(docker.compose("up").at(-1)!.args).toContain("runner=3");
+    expect(docker.runners).toHaveLength(3);
+    expect(docker.runners).toContain(`${PROJECT}-runner-4`);
   });
 
   it.each([
@@ -317,7 +370,7 @@ describe("container sandbox: a run's box", () => {
       CLAUDE_CODE_ENTRYPOINT: "sdk-ts",
     });
     expect(call.args.slice(-9)).toEqual([
-      expect.stringMatching(/^iointel-evals-abcd1234-\d+$/),
+      UNIT_1,
       "setsid",
       "--wait",
       "sh",
@@ -402,19 +455,30 @@ describe("container sandbox: a run's box", () => {
     ]);
   });
 
-  it("stop() removes containers still running, the proxy and the network", async () => {
+  it("stop() brings the whole project down, unit containers still running included", async () => {
     const { docker, s } = await openBox();
     await s.stop();
-    const rms = docker.find("rm").map((c) => c.args.join(" "));
-    expect(rms).toContainEqual(
-      expect.stringMatching(/^rm --force --volumes iointel-evals-abcd1234-1$/),
-    );
-    expect(rms).toContain("rm --force iointel-evals-abcd1234-proxy");
-    expect(docker.find("network", "rm")[0]!.args).toEqual([
-      "network",
-      "rm",
-      "iointel-evals-abcd1234",
+    expect(docker.compose("down")[0]!.args.slice(COMPOSE.length)).toEqual([
+      "down",
+      "--volumes",
+      "--remove-orphans",
     ]);
+    await s.stop(); // a second stop() does nothing more
+    expect(docker.compose("down")).toHaveLength(1);
+  });
+
+  it("asks the proxy's container (named by compose) for the allowlist and the log", async () => {
+    const { docker, box } = await openBox();
+    await box.close();
+    const proxyCalls = docker.find(
+      "exec",
+      "--interactive",
+      `${PROJECT}-egress-proxy-1`,
+    );
+    expect(proxyCalls).toHaveLength(1);
+    expect(
+      docker.find("exec", `${PROJECT}-egress-proxy-1`, "cat"),
+    ).toHaveLength(1);
   });
 
   it("copies credential files into each container", async () => {
@@ -458,12 +522,10 @@ describe("eval:shell", () => {
       "--tty",
       "--workdir",
       "/home/node/project/work",
-      "iointel-evals-abcd1234-1",
+      UNIT_1,
       "bash",
     ]);
-    expect(
-      docker.find("rm", "--force", "--volumes", "iointel-evals-abcd1234-1"),
-    ).toHaveLength(1);
+    expect(docker.find("rm", "--force", "--volumes", UNIT_1)).toHaveLength(1);
   });
 });
 

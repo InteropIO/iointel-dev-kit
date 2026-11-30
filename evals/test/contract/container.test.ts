@@ -81,6 +81,48 @@ describe.skipIf(!dockerUp)("container sandbox (real Docker)", () => {
     }
   });
 
+  it("starts unit containers with compose.yaml's hardening and limits, on the internal network only", async () => {
+    const box = await sandbox.open({ network: true });
+    const name = spawnSync("docker", [
+      "ps",
+      "--filter",
+      `label=com.docker.compose.project=${sandbox.project}`,
+      "--filter",
+      "label=iointel-evals.role=unit",
+      "--format",
+      "{{.Names}}",
+    ])
+      .stdout.toString()
+      .trim();
+    try {
+      const inspected = spawnSync("docker", ["inspect", name]);
+      const [c] = JSON.parse(inspected.stdout.toString());
+      expect(c.HostConfig).toMatchObject({
+        ReadonlyRootfs: true,
+        CapDrop: ["ALL"],
+        SecurityOpt: ["no-new-privileges:true"],
+        Init: true,
+        NanoCpus: 2_000_000_000,
+        Memory: 4 * 1024 ** 3,
+        MemorySwap: 4 * 1024 ** 3,
+        PidsLimit: 1024,
+      });
+      expect(c.Config.User).toBe("node");
+      const networks = Object.keys(c.NetworkSettings.Networks);
+      expect(networks).toEqual([`${sandbox.project}_sandbox`]);
+      const internal = spawnSync("docker", [
+        "network",
+        "inspect",
+        "--format",
+        "{{.Internal}}",
+        networks[0]!,
+      ]);
+      expect(internal.stdout.toString().trim()).toBe("true");
+    } finally {
+      await box.close();
+    }
+  });
+
   it("prepares a workspace from an official template, diffs the agent's changes and runs commands", async () => {
     const workspace = new GitWorkspaceManager({
       skillDir: path.resolve(evalsRoot, "../skills", SKILL),

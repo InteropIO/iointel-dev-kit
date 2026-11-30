@@ -3,14 +3,13 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { Evals } from "../shared/contracts.js";
-import type { DockerCli } from "./docker-cli.js";
+import type { DockerCli, DockerRunOptions } from "./docker-cli.js";
 import { allowedHosts, type IsolationConfig } from "./isolation-config.js";
-import { ensureImage, type RunnerImageSpec } from "./runner-image.js";
+import { imageTag, type RunnerImageSpec } from "./runner-image.js";
 
-/** Label keys on everything the engine creates, so leftovers can be found and removed. */
+/** Label keys on everything the engine creates (set in docker/compose.yaml), for the leftover sweep. */
 export const LABELS = {
   run: "iointel-evals.run",
-  role: "iointel-evals.role",
   pid: "iointel-evals.pid",
   host: "iointel-evals.host",
 } as const;
@@ -18,10 +17,11 @@ export const LABELS = {
 /** Shared by every runner container: npm's cache is content-addressed, so sharing it is safe. */
 export const NPM_CACHE_VOLUME = "iointel-evals-npm-cache";
 
+/** The file that describes the container environment, inside the image's build context. */
+export const COMPOSE_FILE = "compose.yaml";
+
 const ROOT = "/home/node/project";
-const PROXY_ALIAS = "egress-proxy";
-const PROXY_PORT = 3128;
-const PROXY_URL = `http://${PROXY_ALIAS}:${PROXY_PORT}`;
+const BUILD_TIMEOUT_MS = 20 * 60_000;
 /** Left out of the copy a container's workdir gets on the host. */
 const SNAPSHOT_EXCLUDES = ["node_modules"];
 
@@ -60,22 +60,6 @@ const HOST_ONLY_ENV = new Set([
   "CLAUDE_CONFIG_DIR",
 ]);
 
-/** Set in every runner container: route traffic through the proxy, and keep agent tools quiet. */
-const STATIC_ENV: Readonly<Record<string, string>> = {
-  HTTP_PROXY: PROXY_URL,
-  HTTPS_PROXY: PROXY_URL,
-  http_proxy: PROXY_URL,
-  https_proxy: PROXY_URL,
-  NO_PROXY: "localhost,127.0.0.1",
-  no_proxy: "localhost,127.0.0.1",
-  // Node's own fetch ignores proxy variables unless told otherwise.
-  NODE_USE_ENV_PROXY: "1",
-  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-  DISABLE_AUTOUPDATER: "1",
-  npm_config_update_notifier: "false",
-  npm_config_fund: "false",
-};
-
 /** What a run's agents need to authenticate inside a container. */
 export interface CredentialPlan {
   /** Reasons the run can't start (e.g. no credential a container can use). */
@@ -88,6 +72,7 @@ export interface CredentialPlan {
 
 export interface ContainerSandboxOptions {
   readonly docker: DockerCli;
+  /** evals/docker (the build context, holding compose.yaml) and the agent CLI versions. */
   readonly image: RunnerImageSpec;
   readonly config: IsolationConfig;
   /** Host folder for each run's copy of its workdir (the snapshot). */
@@ -104,30 +89,39 @@ export interface ContainerSandboxOptions {
 }
 
 /**
- * --isolation container. One eval run gets an internal Docker network whose only way out is an
- * allowlisting proxy container. Each unit gets a fresh runner container on that network, removed
- * after its files are copied out. See README "Container isolation".
+ * --isolation container. The environment is docker/compose.yaml: one Compose project per eval run
+ * holds an internal network whose only way out is an allowlisting proxy container. Each unit gets a
+ * fresh container of the `runner` service on that network (the service is scaled up by one), removed
+ * after its files are copied out. Work inside a container goes through `docker exec`. See README
+ * "Container isolation".
  */
 export class ContainerSandbox implements Evals.Sandbox.Provider {
   public readonly isolation = "container";
   public readonly runId: string;
+  /** The Compose project of this eval run. */
+  public readonly project: string;
   private readonly log: (line: string) => void;
-  private readonly labels: string[];
-  private image: string | undefined;
+  private readonly composeFile: string;
+  private composeEnv: Record<string, string>;
   private proxy: EgressProxy | undefined;
   private credentialFiles: CredentialPlan["files"] = [];
-  private seq = 0;
-  /** Runner containers not yet closed, removed by stop() (e.g. on Ctrl-C). */
-  private readonly running = new Set<string>();
+  /**
+   * Adding and removing runner containers one at a time: a unit's container is made by scaling the
+   * service to "how many there are now, plus one", which only holds if nothing changes in between.
+   */
+  private queue: Promise<unknown> = Promise.resolve();
 
   public constructor(private readonly options: ContainerSandboxOptions) {
     this.runId = options.runId ?? randomBytes(4).toString("hex");
+    this.project = `iointel-evals-${this.runId}`;
     this.log = options.log ?? (() => {});
-    this.labels = labelArgs({
-      [LABELS.run]: this.runId,
-      [LABELS.pid]: String(process.pid),
-      [LABELS.host]: os.hostname(),
-    });
+    this.composeFile = path.join(options.image.contextDir, COMPOSE_FILE);
+    this.composeEnv = {
+      ...options.image.buildArgs,
+      EVAL_RUN_ID: this.runId,
+      EVAL_RUN_PID: String(process.pid),
+      EVAL_RUN_HOST: os.hostname(),
+    };
   }
 
   /** Checks Docker and credentials, removes leftovers, builds the image, starts the proxy. */
@@ -141,6 +135,13 @@ export class ContainerSandbox implements Evals.Sandbox.Provider {
       throw new Error(
         `--isolation container needs a running Docker daemon, and \`docker version\` failed. Start Docker Desktop and try again.\n${version.stderr.trim()}`,
       );
+    const compose = await docker.run(["compose", "version"], {
+      timeoutMs: 30_000,
+    });
+    if (compose.code !== 0)
+      throw new Error(
+        `--isolation container needs Docker Compose v2 (\`docker compose\`), which Docker Desktop includes.\n${compose.stderr.trim()}`,
+      );
 
     const plan = this.options.credentials(tools);
     if (plan.problems.length) throw new Error(plan.problems.join("\n"));
@@ -148,57 +149,39 @@ export class ContainerSandbox implements Evals.Sandbox.Provider {
     this.credentialFiles = plan.files;
 
     await this.removeLeftovers();
-    this.image = await ensureImage(docker, this.options.image, this.log);
+    await this.ensureImage();
     await mustSucceed(
-      docker.run([
-        "volume",
-        "create",
-        "--label",
-        `${LABELS.role}=npm-cache`,
-        NPM_CACHE_VOLUME,
-      ]),
+      docker.run(["volume", "create", NPM_CACHE_VOLUME]),
       "create the npm cache volume",
     );
-    this.proxy = new EgressProxy(docker, this.runId, this.image, this.labels);
-    await this.proxy.start();
+    await mustSucceed(
+      this.compose(["up", "--detach", "egress-proxy"]),
+      "start the egress proxy",
+    );
+    this.proxy = new EgressProxy(docker, `${this.project}-egress-proxy-1`);
   }
 
-  /** Removes the proxy, the network and any runner container still running. Safe to call twice. */
+  /** Removes the project: runner containers still running (e.g. on Ctrl-C), the proxy, the networks. Safe to call twice. */
   public async stop(): Promise<void> {
-    const left = [...this.running];
-    this.running.clear();
-    if (left.length)
-      await this.options.docker.run(["rm", "--force", "--volumes", ...left]);
-    await this.proxy?.stop();
+    if (!this.proxy) return;
     this.proxy = undefined;
+    await this.serial(() =>
+      this.compose(["down", "--volumes", "--remove-orphans"]),
+    );
   }
 
   public async open({
     network,
   }: Evals.Sandbox.OpenOptions): Promise<Evals.Sandbox.Box> {
     const { docker, config } = this.options;
-    if (!this.image || !this.proxy)
-      throw new Error("the container sandbox was not started");
+    if (!this.proxy) throw new Error("the container sandbox was not started");
     const hostRoot = await mkdtemp(
       path.join(this.options.workdirRoot, "project-"),
     );
-    const name = `iointel-evals-${this.runId}-${++this.seq}`;
     const keep = !!this.options.keep;
-    this.running.add(name);
+    let name: string | undefined;
     try {
-      await mustSucceed(
-        docker.run([
-          "run",
-          "--detach",
-          "--name",
-          name,
-          ...this.labels,
-          ...labelArgs({ [LABELS.role]: "unit" }),
-          ...unitContainerArgs(config, this.proxy.network),
-          this.image,
-        ]),
-        "start a runner container",
-      );
+      name = await this.serial(() => this.addRunner());
       const ip = await this.proxy.addressOf(name);
       await this.proxy.register(ip, allowedHosts(config, network));
       for (const file of this.credentialFiles)
@@ -210,11 +193,10 @@ export class ContainerSandbox implements Evals.Sandbox.Provider {
         this.proxy,
         hostRoot,
         keep,
-        () => this.running.delete(name),
+        () => this.removeRunner(name!),
       );
     } catch (err) {
-      this.running.delete(name);
-      await docker.run(["rm", "--force", "--volumes", name]);
+      if (name) await this.removeRunner(name);
       await rm(hostRoot, { recursive: true, force: true });
       throw err;
     }
@@ -233,6 +215,96 @@ export class ContainerSandbox implements Evals.Sandbox.Provider {
     } finally {
       await box.close();
     }
+  }
+
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(fn, fn);
+    this.queue = next.catch(() => {});
+    return next;
+  }
+
+  /** The names of the run's runner containers. */
+  private async runners(): Promise<string[]> {
+    const listed = await mustSucceed(
+      this.compose(["ps", "--all", "--format", "{{.Name}}", "runner"]),
+      "list the runner containers",
+    );
+    return listed.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  }
+
+  /** Scales the runner service up by one; returns the new container's name (e.g. <project>-runner-3). */
+  private async addRunner(): Promise<string> {
+    const before = await this.runners();
+    const up = await this.compose([
+      "up",
+      "--detach",
+      "--no-recreate",
+      "--no-deps",
+      "--scale",
+      `runner=${before.length + 1}`,
+      "runner",
+    ]);
+    const added = (await this.runners()).filter((n) => !before.includes(n));
+    if (up.code !== 0 || added.length !== 1) {
+      if (added.length)
+        await this.options.docker.run(["rm", "--force", "--volumes", ...added]);
+      throw new Error(
+        `Could not start a runner container: ${up.stderr.trim() || `${added.length} containers were created instead of 1`}`,
+      );
+    }
+    return added[0]!;
+  }
+
+  private async removeRunner(name: string): Promise<void> {
+    await this.serial(() =>
+      this.options.docker.run(["rm", "--force", "--volumes", name]),
+    );
+  }
+
+  /**
+   * `docker compose` on this run's project, with the variables compose.yaml expects. The `unit`
+   * profile is on, so `ps` and `down` include the runner containers.
+   */
+  private compose(args: readonly string[], options: DockerRunOptions = {}) {
+    return this.options.docker.run(
+      [
+        "compose",
+        "--ansi",
+        "never",
+        "--file",
+        this.composeFile,
+        "--project-name",
+        this.project,
+        "--profile",
+        "unit",
+        ...args,
+      ],
+      { ...options, env: { ...this.composeEnv, ...options.env } },
+    );
+  }
+
+  /**
+   * The runner image is tagged with a hash of its build context and the agent CLI versions, so it is
+   * built (with compose.yaml's build settings) exactly when one of them changed.
+   */
+  private async ensureImage(): Promise<void> {
+    const tag = await imageTag(this.options.image);
+    this.composeEnv = { ...this.composeEnv, EVAL_RUNNER_IMAGE: tag };
+    const existing = await this.options.docker.run(["image", "inspect", tag]);
+    if (existing.code === 0) return;
+    this.log(
+      `Building the runner image ${tag} (first container run, or its inputs changed)…`,
+    );
+    const built = await this.compose(["build", "egress-proxy"], {
+      timeoutMs: BUILD_TIMEOUT_MS,
+    });
+    if (built.code !== 0)
+      throw new Error(
+        `Building the runner image failed:\n${(built.stderr || built.stdout).slice(-4000)}`,
+      );
   }
 
   /**
@@ -270,39 +342,6 @@ export class ContainerSandbox implements Evals.Sandbox.Provider {
     const networks = await stale("network");
     if (networks.length) await docker.run(["network", "rm", ...networks]);
   }
-}
-
-/** The flags every runner container starts with: hardening, limits, volumes, proxy settings. */
-export function unitContainerArgs(
-  config: IsolationConfig,
-  network: string,
-): string[] {
-  const { cpus, memory, pids } = config.limits;
-  return [
-    "--network",
-    network,
-    "--init",
-    "--read-only",
-    "--tmpfs",
-    "/tmp:rw,exec,nosuid,size=1g",
-    "--mount",
-    "type=volume,dst=/home/node",
-    "--mount",
-    `type=volume,src=${NPM_CACHE_VOLUME},dst=/home/node/.npm`,
-    "--cap-drop",
-    "ALL",
-    "--security-opt",
-    "no-new-privileges",
-    "--cpus",
-    String(cpus),
-    "--memory",
-    memory,
-    "--memory-swap",
-    memory,
-    "--pids-limit",
-    String(pids),
-    ...Object.entries(STATIC_ENV).flatMap(([k, v]) => ["--env", `${k}=${v}`]),
-  ];
 }
 
 /**
@@ -345,7 +384,8 @@ class ContainerBox implements Evals.Sandbox.Box {
     private readonly proxy: EgressProxy,
     private readonly hostRoot: string,
     public readonly kept: boolean,
-    private readonly onClosed: () => void,
+    /** Removes the container (through the sandbox, which serializes it with new containers). */
+    private readonly remove: () => Promise<void>,
   ) {
     this.hostWorkdir = path.join(hostRoot, "work");
   }
@@ -530,92 +570,26 @@ class ContainerBox implements Evals.Sandbox.Box {
     // The log is read before the IP is released: a later container may get the same address.
     this.finalLog = await this.proxy.readLog(this.ip).catch(() => []);
     await this.proxy.forget(this.ip).catch(() => {});
-    await this.docker.run(["rm", "--force", "--volumes", this.container]);
-    this.onClosed();
+    await this.remove();
     if (!this.kept)
       await rm(this.hostRoot, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
-/** The proxy container of one eval run, and the internal network it guards. */
+/** The egress proxy container of one eval run (started by compose.yaml): per-container allowlists and logs. */
 class EgressProxy {
-  public readonly network: string;
-  private readonly name: string;
-
   public constructor(
     private readonly docker: DockerCli,
-    runId: string,
-    private readonly image: string,
-    private readonly labels: readonly string[],
-  ) {
-    this.network = `iointel-evals-${runId}`;
-    this.name = `iointel-evals-${runId}-proxy`;
-  }
+    private readonly name: string,
+  ) {}
 
-  public async start(): Promise<void> {
-    await mustSucceed(
-      this.docker.run([
-        "network",
-        "create",
-        "--internal",
-        ...this.labels,
-        this.network,
-      ]),
-      "create the run's internal network",
-    );
-    // Started on the default bridge (its way out), then attached to the internal network.
-    await mustSucceed(
-      this.docker.run([
-        "run",
-        "--detach",
-        "--name",
-        this.name,
-        ...this.labels,
-        ...labelArgs({ [LABELS.role]: "proxy" }),
-        "--init",
-        "--read-only",
-        "--tmpfs",
-        "/tmp:rw,nosuid,size=64m",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-        "--memory",
-        "256m",
-        "--pids-limit",
-        "256",
-        "--entrypoint",
-        "node",
-        this.image,
-        "/opt/evals/proxy.mjs",
-      ]),
-      "start the egress proxy",
-    );
-    await mustSucceed(
-      this.docker.run([
-        "network",
-        "connect",
-        "--alias",
-        PROXY_ALIAS,
-        this.network,
-        this.name,
-      ]),
-      "attach the egress proxy to the run's network",
-    );
-  }
-
-  public async stop(): Promise<void> {
-    await this.docker.run(["rm", "--force", this.name]);
-    await this.docker.run(["network", "rm", this.network]);
-  }
-
-  /** A container's IP on the run's network: how the proxy tells runs apart. */
+  /** A unit container's IP (it is on the sandbox network only): how the proxy tells runs apart. */
   public async addressOf(container: string): Promise<string> {
     const result = await mustSucceed(
       this.docker.run([
         "inspect",
         "--format",
-        `{{(index .NetworkSettings.Networks "${this.network}").IPAddress}}`,
+        "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
         container,
       ]),
       "read the runner container's address",
@@ -694,10 +668,6 @@ export function summarizeLog(text: string): Evals.Sandbox.NetworkRequest[] {
       b.count - a.count ||
       a.host.localeCompare(b.host),
   );
-}
-
-function labelArgs(labels: Record<string, string>): string[] {
-  return Object.entries(labels).flatMap(([k, v]) => ["--label", `${k}=${v}`]);
 }
 
 async function mustSucceed<T extends { code: number | null; stderr: string }>(

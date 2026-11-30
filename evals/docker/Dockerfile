@@ -1,9 +1,9 @@
-# Runner image for `npm run eval -- --isolation container`. Each eval run starts one container from
-# it per unit (case x target x repeat), plus one for the egress proxy (proxy.mjs).
+# Runner image for `npm run eval -- --isolation container`. compose.yaml (next to this file) starts
+# one container from it per unit (case x target x repeat), plus one for the egress proxy (proxy.mjs).
 #
-# Built locally by the engine and tagged with a hash of this folder and the build args, so editing
-# this file or upgrading the agent SDKs rebuilds it. Build args are filled in from the versions the
-# installed SDKs expect (see src/sandbox/runner-image.ts).
+# Built locally by the engine (`docker compose build`) and tagged with a hash of this folder (except
+# compose.yaml) and the build args, so editing this file or the proxy, or upgrading the agent SDKs,
+# rebuilds it. Build args are the versions the installed SDKs expect (src/sandbox/runner-image.ts).
 FROM node:24-bookworm-slim
 
 RUN apt-get update \

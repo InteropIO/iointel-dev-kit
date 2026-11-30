@@ -1,12 +1,10 @@
-// The runner image: built locally from evals/docker, tagged by a content hash so it is rebuilt
-// exactly when the Dockerfile, the proxy or the agent CLI versions change.
+// The runner image: built locally from evals/docker (compose.yaml's build settings), tagged by a
+// content hash so it is rebuilt exactly when the Dockerfile, the proxy or the agent CLI versions change.
 import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
-import type { DockerCli } from "./docker-cli.js";
 
 export const IMAGE_REPOSITORY = "iointel-evals-runner";
-const BUILD_TIMEOUT_MS = 20 * 60_000;
 
 export interface RunnerImageSpec {
   /** The build context: evals/docker. */
@@ -46,7 +44,10 @@ export async function agentCliVersions(
 /** iointel-evals-runner:<12 hex chars of the context files and build args>. */
 export async function imageTag(spec: RunnerImageSpec): Promise<string> {
   const hash = createHash("sha256");
-  const files = (await readdir(spec.contextDir)).sort();
+  // compose.yaml is not part of the image, so editing it (e.g. limits) doesn't force a rebuild.
+  const files = (await readdir(spec.contextDir))
+    .filter((f) => f !== "compose.yaml")
+    .sort();
   for (const file of files) {
     hash.update(file);
     // Line endings normalised, so a Windows checkout hashes like a Linux one.
@@ -59,39 +60,4 @@ export async function imageTag(spec: RunnerImageSpec): Promise<string> {
   }
   hash.update(JSON.stringify(Object.entries(spec.buildArgs).sort()));
   return `${IMAGE_REPOSITORY}:${hash.digest("hex").slice(0, 12)}`;
-}
-
-/** Builds the image unless that tag already exists. Returns the tag. */
-export async function ensureImage(
-  docker: DockerCli,
-  spec: RunnerImageSpec,
-  log: (line: string) => void,
-): Promise<string> {
-  const tag = await imageTag(spec);
-  const existing = await docker.run(["image", "inspect", tag]);
-  if (existing.code === 0) return tag;
-
-  log(
-    `Building the runner image ${tag} (first container run, or its inputs changed)…`,
-  );
-  const built = await docker.run(
-    [
-      "build",
-      "--tag",
-      tag,
-      "--label",
-      "iointel-evals.image=runner",
-      ...Object.entries(spec.buildArgs).flatMap(([k, v]) => [
-        "--build-arg",
-        `${k}=${v}`,
-      ]),
-      spec.contextDir,
-    ],
-    { timeoutMs: BUILD_TIMEOUT_MS },
-  );
-  if (built.code !== 0)
-    throw new Error(
-      `Building the runner image failed:\n${(built.stderr || built.stdout).slice(-4000)}`,
-    );
-  return tag;
 }

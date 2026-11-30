@@ -360,7 +360,9 @@ Each run records how triggering was detected, so a Codex trigger rate isn't mist
 
 ## Container isolation
 
-`npm run eval -- --isolation container` runs every unit in its own fresh Docker container instead of a temp folder on your machine. It's opt-in: `host` stays the default until container mode is proven. It needs Docker Desktop (Windows, macOS) or Docker Engine (Linux CI).
+`npm run eval -- --isolation container` runs every unit in its own fresh Docker container instead of a temp folder on your machine. It's opt-in: `host` stays the default until container mode is proven. It needs Docker Desktop (Windows, macOS) or Docker Engine with the Compose plugin (Linux CI).
+
+The whole container environment is one file, [`docker/compose.yaml`](docker/compose.yaml): the runner image build, the egress proxy, the networks, the hardening, the limits and the npm cache. `isolation.json` holds only the network allowlists. The engine runs Compose for you, so you don't run it by hand. Each eval run is one Compose project, `iointel-evals-<run id>`, and Docker Desktop shows it as one group: the `egress-proxy` container plus a `runner-<n>` container for each unit running right now.
 
 ```mermaid
 flowchart LR
@@ -368,7 +370,7 @@ flowchart LR
         engine["EvalEngine<br/>(SDKs, judge, reports)"]
         snap["project-XXXX/work<br/>copy of the workdir"]
     end
-    subgraph docker["Docker: one internal network per eval run"]
+    subgraph docker["Compose project iointel-evals-&lt;run&gt;: one internal network"]
         unit1["runner container<br/>(one per unit)"]
         unit2["runner container"]
         proxy["egress proxy<br/>allowlist per container"]
@@ -393,7 +395,7 @@ The SDKs stay on your machine and start the agent's CLI inside the container thr
 
 - runs as the non-root `node` user, with `--cap-drop ALL` and `no-new-privileges`;
 - has a read-only root, with a writable home (a volume removed along with the container) and `/tmp`;
-- has the CPU, memory and PID limits from `isolation.json`;
+- has CPU, memory and PID limits: 2 CPUs, 4 GB (no swap) and 1024 processes by default. Set `EVAL_CPUS`, `EVAL_MEMORY` (Docker syntax, e.g. `6g`) or `EVAL_PIDS` in `evals/.env` to change them;
 - doesn't see your files, `~/.claude` or your environment.
 
 Only credentials are passed in, by name, and so are the settings the SDK adds. Your host's own environment is never forwarded.
@@ -414,7 +416,6 @@ There's no fully open setting. A blocked request fails at once with a 403 from t
 |---|---|
 | `network.always` | Hosts every run may reach, `network: false` included |
 | `network.allow` | Extra hosts for `network: true` and `{ allow }` cases |
-| `limits.cpus` / `limits.memory` / `limits.pids` | Per-container limits (`--cpus`, `--memory` with no swap, `--pids-limit`) |
 
 Hosts are exact names (`github.com`) or subdomain wildcards (`*.example.com`, which doesn't match `example.com` itself).
 
@@ -427,14 +428,16 @@ Hosts are exact names (`github.com`) or subdomain wildcards (`*.example.com`, wh
 
 The agent can read its own credential inside the container.
 
-**The runner image.** `evals/docker/Dockerfile` is built locally the first time and tagged `iointel-evals-runner:<hash>`. It contains Node 24, git and the egress proxy, plus the Claude Code and Codex CLIs at the versions the installed SDKs expect. Changing the Dockerfile or the proxy, or upgrading an SDK, changes the hash and triggers a rebuild. There's no registry.
+**The runner image.** `evals/docker/Dockerfile` is built locally the first time (with `docker compose build`) and tagged `iointel-evals-runner:<hash>`. It contains Node 24, git and the egress proxy, plus the Claude Code and Codex CLIs at the versions the installed SDKs expect. Changing the Dockerfile or the proxy, or upgrading an SDK, changes the hash and triggers a rebuild. Editing `compose.yaml` doesn't. There's no registry.
 
 **Lifecycle.**
 
-- Each eval run creates one internal network and one proxy container, both removed at the end.
+- Each eval run brings up its Compose project: the internal network, the egress network and the proxy container.
+- Each unit adds one container by scaling the `runner` service up by one. It is removed when the unit is done, so `runner-<n>` numbers keep growing during a run.
+- At the end, `docker compose down` removes the project.
 - `--concurrency` limits how many runner containers run at once.
-- A named volume, `iointel-evals-npm-cache`, shares npm's cache across runs to speed up `npm install`.
-- Everything is labelled `iointel-evals.run=<id>`. Ctrl-C removes the run's containers, and the next run's preflight removes anything left by a run whose process is gone.
+- A named volume, `iointel-evals-npm-cache`, shares npm's cache across runs to speed up `npm install`. `down` leaves it alone.
+- Everything is labelled `iointel-evals.run=<id>`. Ctrl-C brings the project down, and the next run's preflight removes anything left by a run whose process is gone.
 
 **Inspecting a kept workspace.** With `--keep-workdirs`, the report and the progress line print a command like `npm run eval:shell -- "<kept folder>"`. It copies the kept files into a fresh runner container behind the same proxy and opens `bash` there. Run `npm install` first, because `node_modules` isn't kept. The container goes away when you exit, and your kept folder isn't changed.
 
@@ -670,8 +673,8 @@ evals/
 ├── cases/                    your JSON cases
 ├── templates/                local starting projects (input.template.local)
 ├── baseline.json             approved reference (committed, once you approve a run)
-├── isolation.json            allowlists and limits for --isolation container
-├── docker/                   runner image: Dockerfile and the egress proxy (proxy.mjs)
+├── isolation.json            network allowlists for --isolation container
+├── docker/                   compose.yaml (the container environment), the runner Dockerfile and the egress proxy (proxy.mjs)
 ├── calibration/              judge calibration items: frozen runs with human labels (committed)
 ├── src/
 │   ├── cli.ts                argument parsing, wires real adapters/judge/workspace into an EvalEngine
