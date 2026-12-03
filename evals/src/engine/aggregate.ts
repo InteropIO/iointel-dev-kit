@@ -50,7 +50,6 @@ function caseReport(
     target,
     prompt: c.input.prompt,
     ...(c.input.reply ? { reply: c.input.reply } : {}),
-    network: c.network,
     pass: passRate === null ? null : passRate >= threshold - 1e-9,
     threshold,
     rubricThreshold: judgeOf(c) ? rubricThresholdOf(c) : null,

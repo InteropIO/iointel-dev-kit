@@ -21,8 +21,8 @@ export async function addItems(
   const summary = await readJson<Evals.Summary.File>(
     path.join(runDir, SUMMARY_FILE),
   );
-  if (summary?.version !== 2)
-    throw new CalibrationError(`Run ${runId} has no version 2 ${SUMMARY_FILE}`);
+  if (!summary)
+    throw new CalibrationError(`Run ${runId} has no ${SUMMARY_FILE}`);
 
   const loaded = (await loadCases(options.casesDir)).find(
     (l) => l.case.id === options.caseId,

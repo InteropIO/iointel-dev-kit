@@ -14,7 +14,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const SKILL = "io-intelligence";
 const workspace = new GitWorkspaceManager({
   skillDir: path.resolve(here, "../../../skills", SKILL),
-  localTemplatesDir: path.resolve(here, "../../templates"),
+  evalsRoot: path.resolve(here, "../.."),
 });
 const recordings = path.resolve(here, "../fixtures/transcripts");
 
@@ -36,7 +36,6 @@ async function run(
       model: undefined,
       workdir: ws.workdir,
       skillInstallPath,
-      network: true,
       maxTurns: 15,
       timeoutMs: 300_000,
     });

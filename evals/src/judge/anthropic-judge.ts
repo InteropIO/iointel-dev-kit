@@ -114,7 +114,7 @@ Look up what you need and stop; don't review the project beyond the rubric.`;
   ): Promise<Omit<Evals.Judge.Result, "request">> {
     const workdir = input.workdir;
     // Keeps file lookups inside the workspace; tools other than the read-only ones aren't loaded at all.
-    const guard = workdir && createWorkdirGuard(workdir, { network: false });
+    const guard = workdir && createWorkdirGuard(workdir);
     const stream = query({
       prompt: request.prompt,
       options: {

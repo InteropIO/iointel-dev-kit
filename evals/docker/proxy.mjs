@@ -1,8 +1,7 @@
 // The egress proxy for --isolation container. It is the only way out of an eval run's internal
 // Docker network. Each client container is identified by its IP on that network. The engine writes
 // that IP's allowlist to POLICY_DIR/<ip>.json ({ "allow": ["github.com", "*.example.com"] }) before
-// the run starts. Every request is appended to LOG_DIR/<ip>.jsonl, allowed or not. An IP with no
-// policy file gets nothing.
+// the run starts. An IP with no policy file gets nothing.
 //
 // Plain Node, no dependencies: it runs from the runner image (`node /opt/evals/proxy.mjs`), and
 // the engine's tests import isAllowed from it.
@@ -13,7 +12,6 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 const POLICY_DIR = process.env.PROXY_POLICY_DIR ?? "/tmp/policies";
-const LOG_DIR = process.env.PROXY_LOG_DIR ?? "/tmp/logs";
 const PORTS = new Set([80, 443]);
 
 /** Exact host names, or "*.example.com" for any subdomain (not example.com itself). */
@@ -50,18 +48,7 @@ function policyFor(ip) {
 }
 
 function decide(socket, host, port) {
-  const ip = clientIp(socket);
-  const allowed = PORTS.has(port) && isAllowed(host, policyFor(ip));
-  try {
-    fs.appendFileSync(
-      path.join(LOG_DIR, `${ip}.jsonl`),
-      JSON.stringify({ host, port, allowed, at: new Date().toISOString() }) +
-        "\n",
-    );
-  } catch {
-    // Logging must never break traffic.
-  }
-  return allowed;
+  return PORTS.has(port) && isAllowed(host, policyFor(clientIp(socket)));
 }
 
 const HOP_HEADERS = new Set([
@@ -81,7 +68,6 @@ function blockedBody(host) {
 
 export function startProxy(port = 3128) {
   fs.mkdirSync(POLICY_DIR, { recursive: true });
-  fs.mkdirSync(LOG_DIR, { recursive: true });
 
   // Plain HTTP: the client sends an absolute URL.
   const server = http.createServer((req, res) => {

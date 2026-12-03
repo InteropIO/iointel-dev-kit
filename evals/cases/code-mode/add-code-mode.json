@@ -6,8 +6,8 @@
   "input": {
     "prompt": "Can you add Code Mode here?",
     "reply": "Use your recommended defaults and go ahead.",
-    "template": {
-      "local": "io-assist-react-mcp"
+    "baseProject": {
+      "localPath": "templates/io-assist-react-mcp"
     }
   },
   "output": {

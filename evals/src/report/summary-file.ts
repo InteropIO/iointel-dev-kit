@@ -1,5 +1,7 @@
-// Shapes the RunReport into summary.json (Evals.Summary.File), and reads summary.json back
-// (including the pre-version-2 format, which was the RunReport itself) for baseline comparison.
+// Shapes the RunReport into summary.json (Evals.Summary.File), and reads summary.json back for
+// baseline comparison. There is no format version: when the shape changes, the saved results are
+// migrated to it.
+import { rubricPasses } from "../engine/grading.js";
 import type { Evals } from "../shared/contracts.js";
 
 type Summary = Evals.Summary.File;
@@ -13,8 +15,7 @@ export function toSummaryFile(report: RunReport): Summary {
   );
   const { totals } = report;
   return {
-    version: 2,
-    run: {
+    caseRun: {
       id: report.runId,
       startedAt: report.startedAt,
       finishedAt: report.finishedAt,
@@ -90,7 +91,6 @@ function toCase(
     rubricThreshold: c.rubricThreshold,
     ran: c.ran,
     skipped: c.skipped,
-    network: c.network,
     costUsd: usd(c.costUsd),
     ...(change && change.status !== "removed"
       ? {
@@ -127,7 +127,7 @@ function toCase(
       report: `reports/${c.caseId}.md`,
       flow: `flows/${c.caseId}.md`,
     },
-    runs: c.runs.map(toRun),
+    runs: c.runs.map((r) => toRun(r, c.rubricThreshold)),
     ...(c.withoutSkill
       ? {
           withoutSkill: {
@@ -137,14 +137,17 @@ function toCase(
               trigger: share(c.withoutSkill.triggerRate),
             },
             effort: roundEffort(c.withoutSkill.effort),
-            runs: c.withoutSkill.runs.map(toRun),
+            runs: c.withoutSkill.runs.map((r) => toRun(r, c.rubricThreshold)),
           },
         }
       : {}),
   };
 }
 
-function toRun(r: Evals.Report.RunRecord): Evals.Summary.Run {
+function toRun(
+  r: Evals.Report.RunRecord,
+  rubricThreshold: number | null,
+): Evals.Summary.Run {
   const failed = r.checks.filter((c) => !c.pass).length;
   const skipped = r.checks.filter((c) => c.skipped).length;
   return {
@@ -168,6 +171,9 @@ function toRun(r: Evals.Report.RunRecord): Evals.Summary.Run {
     ...(r.judge
       ? {
           judge: {
+            verdict: rubricPasses(r.rubricScore, r.judge, rubricThreshold ?? 1)
+              ? ("pass" as const)
+              : ("fail" as const),
             score: share(r.rubricScore ?? null),
             results: r.judge.map((l) => ({
               criterion: l.text,
@@ -184,30 +190,12 @@ function toRun(r: Evals.Report.RunRecord): Evals.Summary.Run {
       ...(r.workdir ? { workdir: r.workdir } : {}),
       ...(r.reopenCommand ? { reopen: r.reopenCommand } : {}),
     },
-    ...(r.network ? { network: r.network } : {}),
     ...(r.flow ? { flow: r.flow.steps } : {}),
   };
 }
 
-/**
- * The baseline entries a saved summary.json describes. Reads both version 2 and the earlier
- * format (the RunReport itself), so runs saved before the change still serve as a reference.
- */
-export function summaryEntries(
-  saved: Summary | RunReport,
-): Evals.Baseline.Entry[] {
-  if (!isVersion2(saved))
-    return saved.cases.map((c) => ({
-      caseId: c.caseId,
-      target: c.target,
-      kind: c.kind,
-      pass: c.pass,
-      passRate: c.passRate,
-      triggerRate: c.triggerRate,
-      rubricScore: c.rubricScore,
-      costUsd: c.costUsd,
-      flows: c.runs.flatMap((r) => (r.flow ? [r.flow.steps] : [])),
-    }));
+/** The baseline entries a saved summary.json describes. */
+export function summaryEntries(saved: Summary): Evals.Baseline.Entry[] {
   return saved.cases.map((c) => ({
     caseId: c.id,
     target: c.target,
@@ -223,13 +211,9 @@ export function summaryEntries(
 
 /** The filter options a saved summary.json was run with, and its isolation (absent: host). */
 export function summaryOptions(
-  saved: Summary | RunReport,
+  saved: Summary,
 ): Evals.Engine.Filters & Pick<RunReport["options"], "isolation"> {
-  return isVersion2(saved) ? saved.run.options : saved.options;
-}
-
-function isVersion2(saved: Summary | RunReport): saved is Summary {
-  return (saved as Summary).version === 2;
+  return saved.caseRun.options;
 }
 
 function verdict(pass: boolean | null): Evals.Summary.Verdict {

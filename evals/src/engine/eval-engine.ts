@@ -144,10 +144,6 @@ export class EvalEngine {
     const kept = record.workdir
       ? `\n      workspace kept: ${record.workdir}${record.reopenCommand ? `\n      reopen it with: ${record.reopenCommand}` : ""}`
       : "";
-    const blocked = record.network?.filter((r) => !r.allowed) ?? [];
-    const network = blocked.length
-      ? `\n      blocked by the proxy: ${blocked.map((r) => r.host).join(", ")}`
-      : "";
-    return `${verdict}  ${unit.case.id} [${unit.target}] run ${unit.index + 1}${skill}${network}${kept}`;
+    return `${verdict}  ${unit.case.id} [${unit.target}] run ${unit.index + 1}${skill}${kept}`;
   }
 }

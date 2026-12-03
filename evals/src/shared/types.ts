@@ -23,11 +23,6 @@ export type GuardDecision =
   | { readonly behavior: "allow" }
   | { readonly behavior: "deny"; readonly message: string };
 
-/** Options for the Claude Code workdir guard. */
-export interface GuardOptions {
-  readonly network: boolean;
-}
-
 /** A target id split into its tool and (optional) model: "claude-code/claude-sonnet-5-5". */
 export interface ParsedTarget {
   readonly tool: string;
@@ -38,13 +33,12 @@ export interface ParsedTarget {
 export interface GitWorkspaceOptions {
   /** The working copy of the skill under test. */
   readonly skillDir: string;
-  /** Folder that `input.template.local` names are relative to. */
-  readonly localTemplatesDir: string;
+  /** The evals folder: `input.baseProject.localPath` is relative to it. */
+  readonly evalsRoot: string;
   /** Folder the per-run temp folders are created in; default the OS temp folder. Host sandbox only. */
   readonly workdirRoot?: string;
   /** Keep temp folders after the run, for debugging. Host sandbox only. */
   readonly keep?: boolean;
-  readonly materialize?: Evals.Workspace.TemplateMaterializer;
   /** Where runs happen; default a HostSandbox built from workdirRoot and keep. */
   readonly sandbox?: Evals.Sandbox.Provider;
 }

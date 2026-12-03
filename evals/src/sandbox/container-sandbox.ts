@@ -170,9 +170,7 @@ export class ContainerSandbox implements Evals.Sandbox.Provider {
     );
   }
 
-  public async open({
-    network,
-  }: Evals.Sandbox.OpenOptions): Promise<Evals.Sandbox.Box> {
+  public async open(): Promise<Evals.Sandbox.Box> {
     const { docker, config } = this.options;
     if (!this.proxy) throw new Error("the container sandbox was not started");
     const hostRoot = await mkdtemp(
@@ -183,7 +181,7 @@ export class ContainerSandbox implements Evals.Sandbox.Provider {
     try {
       name = await this.serial(() => this.addRunner());
       const ip = await this.proxy.addressOf(name);
-      await this.proxy.register(ip, allowedHosts(config, network));
+      await this.proxy.register(ip, allowedHosts(config));
       for (const file of this.credentialFiles)
         await docker.copyIn(name, file.host, file.box);
       return new ContainerBox(
@@ -204,11 +202,11 @@ export class ContainerSandbox implements Evals.Sandbox.Provider {
 
   /**
    * npm run eval:shell: copies a kept workspace into a fresh runner container (same image, same
-   * proxy, the global allowlist) and opens a shell there. The container goes away on exit; the kept
+   * proxy and allowlist) and opens a shell there. The container goes away on exit; the kept
    * folder on the host is left as it was.
    */
   public async shell(hostWorkdir: string): Promise<number> {
-    const box = (await this.open({ network: true })) as ContainerBox;
+    const box = (await this.open()) as ContainerBox;
     try {
       await box.copyIn(hostWorkdir, box.workdir);
       return await box.interactive(["bash"]);
@@ -375,7 +373,6 @@ class ContainerBox implements Evals.Sandbox.Box {
   public readonly hostWorkdir: string;
   private static readonly PID_DIR = "/tmp";
   private spawned = 0;
-  private finalLog: readonly Evals.Sandbox.NetworkRequest[] | undefined;
 
   public constructor(
     private readonly docker: DockerCli,
@@ -562,13 +559,7 @@ class ContainerBox implements Evals.Sandbox.Box {
     );
   }
 
-  public async networkLog(): Promise<readonly Evals.Sandbox.NetworkRequest[]> {
-    return this.finalLog ?? (await this.proxy.readLog(this.ip));
-  }
-
   public async close(): Promise<void> {
-    // The log is read before the IP is released: a later container may get the same address.
-    this.finalLog = await this.proxy.readLog(this.ip).catch(() => []);
     await this.proxy.forget(this.ip).catch(() => {});
     await this.remove();
     if (!this.kept)
@@ -576,7 +567,7 @@ class ContainerBox implements Evals.Sandbox.Box {
   }
 }
 
-/** The egress proxy container of one eval run (started by compose.yaml): per-container allowlists and logs. */
+/** The egress proxy container of one eval run (started by compose.yaml): per-container allowlists. */
 class EgressProxy {
   public constructor(
     private readonly docker: DockerCli,
@@ -619,16 +610,6 @@ class EgressProxy {
     );
   }
 
-  public async readLog(ip: string): Promise<Evals.Sandbox.NetworkRequest[]> {
-    const result = await this.docker.run([
-      "exec",
-      this.name,
-      "cat",
-      `/tmp/logs/${ip}.jsonl`,
-    ]);
-    return result.code === 0 ? summarizeLog(result.stdout) : [];
-  }
-
   public async forget(ip: string): Promise<void> {
     await this.docker.run([
       "exec",
@@ -636,38 +617,8 @@ class EgressProxy {
       "rm",
       "-f",
       `/tmp/policies/${ip}.json`,
-      `/tmp/logs/${ip}.jsonl`,
     ]);
   }
-}
-
-/** The proxy's JSON-lines log as one entry per host and verdict, blocked first, then by count. */
-export function summarizeLog(text: string): Evals.Sandbox.NetworkRequest[] {
-  const counts = new Map<string, Evals.Sandbox.NetworkRequest>();
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    let entry: { host?: unknown; allowed?: unknown };
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (typeof entry.host !== "string") continue;
-    const allowed = entry.allowed === true;
-    const key = `${allowed}|${entry.host}`;
-    const prev = counts.get(key);
-    counts.set(key, {
-      host: entry.host,
-      allowed,
-      count: (prev?.count ?? 0) + 1,
-    });
-  }
-  return [...counts.values()].sort(
-    (a, b) =>
-      Number(a.allowed) - Number(b.allowed) ||
-      b.count - a.count ||
-      a.host.localeCompare(b.host),
-  );
 }
 
 async function mustSucceed<T extends { code: number | null; stderr: string }>(

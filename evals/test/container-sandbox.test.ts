@@ -9,7 +9,6 @@ import {
   ContainerSandbox,
   forwardableEnv,
   NPM_CACHE_VOLUME,
-  summarizeLog,
 } from "../src/sandbox/container-sandbox.js";
 import { containerCredentials } from "../src/sandbox/credentials.js";
 import type {
@@ -26,10 +25,12 @@ import { imageTag } from "../src/sandbox/runner-image.js";
 import { isAllowed, splitHostPort } from "../docker/proxy.mjs";
 
 const CONFIG: IsolationConfig = {
-  network: {
-    always: ["api.anthropic.com", "registry.npmjs.org"],
-    allow: ["github.com", "*.interop.io"],
-  },
+  allow: [
+    "api.anthropic.com",
+    "Registry.npmjs.org",
+    "github.com",
+    "*.interop.io",
+  ],
 };
 const CONTEXT_DIR = path.resolve(import.meta.dirname, "..", "docker");
 const IP = "172.30.0.5";
@@ -60,7 +61,6 @@ class FakeDocker implements DockerCli {
   public daemonUp = true;
   public imageExists = true;
   public leftovers = "";
-  public proxyLog = "";
   public execCode = 0;
   public execDelayMs = 0;
   /** The runner service's containers, as compose would name them. */
@@ -99,12 +99,6 @@ class FakeDocker implements DockerCli {
       this.runners = this.runners.filter((n) => !args.includes(n));
     if (args[0] === "ps" || (args[0] === "network" && args[1] === "ls"))
       return ok(this.leftovers);
-    if (
-      args[0] === "exec" &&
-      args.includes("cat") &&
-      String(args.at(-1)).startsWith("/tmp/logs/")
-    )
-      return ok(this.proxyLog);
     if (args[0] === "exec" && args.includes("timeout")) {
       await new Promise((r) => setTimeout(r, this.execDelayMs));
       return { code: this.execCode, stdout: "built\n", stderr: "" };
@@ -265,10 +259,10 @@ describe("container sandbox: start", () => {
 });
 
 describe("container sandbox: a run's box", () => {
-  async function openBox(network: boolean | { allow: string[] } = true) {
+  async function openBox() {
     const ctx = await sandbox();
     await ctx.s.start(["claude-code"]);
-    const box = await ctx.s.open({ network });
+    const box = await ctx.s.open();
     return { ...ctx, box };
   }
 
@@ -292,9 +286,7 @@ describe("container sandbox: a run's box", () => {
   it("gives units opened at the same time their own containers, and scales back as they close", async () => {
     const { s, docker } = await sandbox();
     await s.start([]);
-    const boxes = await Promise.all(
-      [1, 2, 3].map(() => s.open({ network: true })),
-    );
+    const boxes = await Promise.all([1, 2, 3].map(() => s.open()));
     const scales = docker
       .compose("up")
       .flatMap((c) => c.args.filter((a) => a.startsWith("runner=")));
@@ -306,34 +298,21 @@ describe("container sandbox: a run's box", () => {
     ]);
     await boxes[0]!.close();
     expect(docker.runners).toHaveLength(2);
-    await s.open({ network: true });
+    await s.open();
     expect(docker.compose("up").at(-1)!.args).toContain("runner=3");
     expect(docker.runners).toHaveLength(3);
     expect(docker.runners).toContain(`${PROJECT}-runner-4`);
   });
 
-  it.each([
-    [
-      true,
-      ["api.anthropic.com", "registry.npmjs.org", "github.com", "*.interop.io"],
-    ],
-    [false, ["api.anthropic.com", "registry.npmjs.org"]],
-    [
-      { allow: ["example.com"] },
-      [
-        "api.anthropic.com",
-        "registry.npmjs.org",
-        "github.com",
-        "*.interop.io",
-        "example.com",
-      ],
-    ],
-  ] as const)(
-    "registers network %j with the proxy by the container's address",
-    async (network, hosts) => {
-      const { docker } = await openBox(
-        network as boolean | { allow: string[] },
-      );
+  it("registers the allowlist with the proxy by the container's address", async () => {
+    const hosts = [
+      "api.anthropic.com",
+      "registry.npmjs.org",
+      "github.com",
+      "*.interop.io",
+    ];
+    {
+      const { docker } = await openBox();
       const register = docker.calls.find(
         (c) =>
           c.args.includes("/tmp/policies") ||
@@ -341,8 +320,8 @@ describe("container sandbox: a run's box", () => {
       )!;
       expect(register.args.at(-1)).toBe(IP);
       expect(JSON.parse(register.input!)).toEqual({ allow: hosts });
-    },
-  );
+    }
+  });
 
   it("forwards only credentials and the SDK's own settings to an agent, by name", async () => {
     const { docker, box } = await openBox();
@@ -419,15 +398,8 @@ describe("container sandbox: a run's box", () => {
     expect(call.args.at(-1)).toContain("npm run build");
   });
 
-  it("copies the workdir out without node_modules, and reads the proxy log before removing the container", async () => {
+  it("copies the workdir out without node_modules, and forgets the allowlist before removing the container", async () => {
     const { docker, box } = await openBox();
-    docker.proxyLog = [
-      { host: "github.com", allowed: true },
-      { host: "github.com", allowed: true },
-      { host: "evil.example", allowed: false },
-    ]
-      .map((e) => JSON.stringify(e))
-      .join("\n");
 
     await box.sync();
     const copy = docker.find("(copyOut)")[0]!;
@@ -441,18 +413,14 @@ describe("container sandbox: a run's box", () => {
 
     await box.close();
     const order = docker.calls.map((c) => c.args.join(" "));
-    const readAt = order.findIndex(
-      (a) => a.includes(`/tmp/logs/${IP}.jsonl`) && a.includes("cat"),
+    const forgetAt = order.findIndex(
+      (a) => a.includes(`/tmp/policies/${IP}.json`) && a.includes("rm"),
     );
     const rmAt = order.findIndex((a) =>
       a.startsWith("rm --force --volumes iointel-evals-abcd1234-"),
     );
-    expect(readAt).toBeGreaterThan(-1);
-    expect(rmAt).toBeGreaterThan(readAt);
-    expect(await box.networkLog()).toEqual([
-      { host: "evil.example", allowed: false, count: 1 },
-      { host: "github.com", allowed: true, count: 2 },
-    ]);
+    expect(forgetAt).toBeGreaterThan(-1);
+    expect(rmAt).toBeGreaterThan(forgetAt);
   });
 
   it("stop() brings the whole project down, unit containers still running included", async () => {
@@ -467,7 +435,7 @@ describe("container sandbox: a run's box", () => {
     expect(docker.compose("down")).toHaveLength(1);
   });
 
-  it("asks the proxy's container (named by compose) for the allowlist and the log", async () => {
+  it("registers the allowlist with the proxy's container (named by compose)", async () => {
     const { docker, box } = await openBox();
     await box.close();
     const proxyCalls = docker.find(
@@ -476,9 +444,6 @@ describe("container sandbox: a run's box", () => {
       `${PROJECT}-egress-proxy-1`,
     );
     expect(proxyCalls).toHaveLength(1);
-    expect(
-      docker.find("exec", `${PROJECT}-egress-proxy-1`, "cat"),
-    ).toHaveLength(1);
   });
 
   it("copies credential files into each container", async () => {
@@ -496,7 +461,7 @@ describe("container sandbox: a run's box", () => {
       }),
     });
     await s.start(["claude-code"]);
-    await s.open({ network: true });
+    await s.open();
     expect(docker.find("(copyIn)")[0]!.args.slice(2)).toEqual([
       "/host/creds.json",
       "/home/node/.claude/.credentials.json",
@@ -548,21 +513,13 @@ describe("forwardableEnv", () => {
   });
 });
 
-describe("network allowlists", () => {
-  it("resolves true, false and { allow } without ever opening everything", () => {
-    expect(allowedHosts(CONFIG, false)).toEqual([
-      "api.anthropic.com",
-      "registry.npmjs.org",
-    ]);
-    expect(allowedHosts(CONFIG, true)).toHaveLength(4);
-    expect(
-      allowedHosts(CONFIG, { allow: ["Example.com", "github.com"] }),
-    ).toEqual([
+describe("network allowlist", () => {
+  it("is isolation.json's list, lowercased and without duplicates", () => {
+    expect(allowedHosts({ allow: [...CONFIG.allow, "GitHub.com"] })).toEqual([
       "api.anthropic.com",
       "registry.npmjs.org",
       "github.com",
       "*.interop.io",
-      "example.com",
     ]);
   });
 
@@ -589,17 +546,6 @@ describe("network allowlists", () => {
       host: "example.com",
       port: 443,
     });
-  });
-
-  it("summarizes the proxy log, blocked hosts first", () => {
-    expect(
-      summarizeLog(
-        '{"host":"a.com","allowed":true}\nnot json\n{"host":"b.com","allowed":false}\n',
-      ),
-    ).toEqual([
-      { host: "b.com", allowed: false, count: 1 },
-      { host: "a.com", allowed: true, count: 1 },
-    ]);
   });
 });
 

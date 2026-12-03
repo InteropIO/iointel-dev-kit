@@ -145,8 +145,8 @@ export class CodexAdapter implements Evals.Agent.Adapter {
       skipGitRepoCheck: true,
       sandboxMode: "workspace-write",
       approvalPolicy: "never",
-      networkAccessEnabled: input.network,
-      webSearchMode: input.network ? "live" : "disabled",
+      networkAccessEnabled: true,
+      webSearchMode: "live",
     });
     return (await thread.runStreamed(input.prompt, { signal })).events;
   }
@@ -163,7 +163,7 @@ export class CodexAdapter implements Evals.Agent.Adapter {
       input.workdir,
       "--skip-git-repo-check",
       "--config",
-      `web_search="${input.network ? "live" : "disabled"}"`,
+      'web_search="live"',
       "--config",
       'approval_policy="never"',
     ];

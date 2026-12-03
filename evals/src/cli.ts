@@ -35,7 +35,6 @@ const paths = {
   cases: path.join(evalsRoot, "cases"),
   results: path.join(evalsRoot, "results"),
   baseline: path.join(evalsRoot, "baseline.json"),
-  localTemplates: path.join(evalsRoot, "templates"),
   calibration: path.join(evalsRoot, "calibration"),
   isolation: path.join(evalsRoot, "isolation.json"),
 };
@@ -131,7 +130,7 @@ async function main(argv: string[]) {
   const keep = !!values["keep-workdirs"];
   const workspace = new GitWorkspaceManager({
     skillDir: skill.dir,
-    localTemplatesDir: paths.localTemplates,
+    evalsRoot,
     workdirRoot,
     keep,
     ...(isolation === "container"

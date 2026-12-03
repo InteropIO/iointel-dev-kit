@@ -225,7 +225,7 @@ async function makeRun(
       id: "pay",
       kind: "task",
       targets: ["fake/m"],
-      input: { prompt: "Gate payments", template: { local: "app" } },
+      input: { prompt: "Gate payments", baseProject: { localPath: "app" } },
       output: {
         judge: {
           rubric: [
@@ -278,7 +278,6 @@ async function makeRun(
   await writeFile(
     path.join(dirs.results, RUN_ID, "summary.json"),
     JSON.stringify({
-      version: 2,
       cases: [
         { id: "pay", target: "fake/m", runs: [run(1, true), run(2, false)] },
       ],

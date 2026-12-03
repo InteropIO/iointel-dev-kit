@@ -1,6 +1,6 @@
+import path from "node:path";
 import { z } from "zod";
 import { matcherError } from "../checks/matcher.js";
-import { hostPattern } from "../sandbox/isolation-config.js";
 import type { Evals } from "../shared/contracts.js";
 import type { Mutable, Same } from "../shared/types.js";
 
@@ -23,15 +23,23 @@ const targetId = z
     'target must look like "<tool>/<model>", e.g. "claude-code/claude-sonnet-5-5"',
   );
 
-const template = z.union([
-  z.object({ official: z.string().min(1) }).strict(),
-  z.object({ local: z.string().min(1) }).strict(),
-]);
+// A project folder copied into the workdir, relative to the evals folder.
+const baseProject = z
+  .object({
+    localPath: z
+      .string()
+      .min(1)
+      .refine(
+        (p) => !path.isAbsolute(p) && !/^[a-zA-Z]:/.test(p),
+        "localPath must be relative to the evals folder",
+      ),
+  })
+  .strict();
 
 const input = z
   .object({
     prompt: z.string().min(1),
-    template: template.optional(),
+    baseProject: baseProject.optional(),
     reply: z.string().min(1).optional(),
   })
   .strict();
@@ -42,18 +50,6 @@ const common = {
   targets: z
     .array(targetId)
     .min(1, "targets is required and must list at least one target"),
-  network: z
-    .union([
-      z.boolean(),
-      z
-        .object({
-          allow: z
-            .array(hostPattern)
-            .min(1, "network.allow must list at least one host"),
-        })
-        .strict(),
-    ])
-    .default(true),
   repeat: z.number().int().positive().optional(),
   /** Fraction of runs that must pass, 0..1. */
   passThreshold: share.optional(),

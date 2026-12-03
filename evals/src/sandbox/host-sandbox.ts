@@ -109,10 +109,6 @@ class HostBox implements Evals.Sandbox.Box {
   /** Nothing to do: on the host, the adapters' own kill reaches the agent process. */
   public async stopProcesses(): Promise<void> {}
 
-  public async networkLog(): Promise<undefined> {
-    return undefined;
-  }
-
   public async close(): Promise<void> {
     if (!this.kept)
       await rm(this.root, { recursive: true, force: true, maxRetries: 3 });

@@ -1,9 +1,8 @@
-// isolation.json: the network allowlists for --isolation container. Everything else about the
+// isolation.json: the network allowlist for --isolation container. Everything else about the
 // containers (hardening, resource limits, networks) is in docker/compose.yaml.
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { EvalSetupError } from "../engine/errors.js";
-import type { Evals } from "../shared/contracts.js";
 
 /** A host name ("github.com") or a subdomain wildcard ("*.example.com", which does not match example.com). */
 export const hostPattern = z
@@ -16,14 +15,8 @@ export const hostPattern = z
 const configSchema = z
   .object({
     $comment: z.string().optional(),
-    network: z
-      .object({
-        /** Reachable in every run, even network: false: the model APIs and the npm registry. */
-        always: z.array(hostPattern),
-        /** Also reachable when network is true (or an { allow } list). */
-        allow: z.array(hostPattern),
-      })
-      .strict(),
+    /** The hosts every container run may reach. */
+    allow: z.array(hostPattern),
   })
   .strict();
 
@@ -46,21 +39,7 @@ export async function loadIsolationConfig(
   return parsed.data;
 }
 
-/**
- * The hosts a run may reach. false: only `always` (model APIs, npm registry). true: `always` and
- * `allow`. { allow }: those plus the case's own hosts. There is no fully open setting.
- */
-export function allowedHosts(
-  config: IsolationConfig,
-  network: Evals.Cases.Network,
-): string[] {
-  const hosts =
-    network === false
-      ? config.network.always
-      : [
-          ...config.network.always,
-          ...config.network.allow,
-          ...(network === true ? [] : network.allow),
-        ];
-  return [...new Set(hosts.map((h) => h.toLowerCase()))];
+/** The hosts a run may reach: isolation.json's allowlist. There is no fully open setting. */
+export function allowedHosts(config: IsolationConfig): string[] {
+  return [...new Set(config.allow.map((h) => h.toLowerCase()))];
 }

@@ -1,4 +1,5 @@
-import { access, mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { GitWorkspaceManager } from "../src/workspace/workspace.js";
@@ -20,7 +21,7 @@ const PACKAGE_JSON = JSON.stringify({
   dependencies: { react: "^19.0.0" },
 });
 
-// `input` is merged over the default input (`template: undefined` starts from an empty folder);
+// `input` is merged over the default input (`baseProject: undefined` starts from an empty folder);
 // other overrides (including `output`) replace top-level fields.
 const task = (
   id: string,
@@ -32,7 +33,7 @@ const task = (
   ...extra,
   input: {
     prompt: "Add an MCP tool",
-    template: { local: "react-app" },
+    baseProject: { localPath: "projects/react-app" },
     ...input,
   },
 });
@@ -54,9 +55,11 @@ const implementTask = fakeAdapter(async (input) => {
 });
 
 describe("task cases", () => {
-  it("seeds from a local template, runs structural checks and commands, and gives the judge the diff", async () => {
+  it("seeds from a base project, runs structural checks and commands, and gives the judge the diff", async () => {
     const env = await makeEnv();
-    await env.writeLocalTemplate("react-app", { "package.json": PACKAGE_JSON });
+    await env.writeBaseProject("projects/react-app", {
+      "package.json": PACKAGE_JSON,
+    });
     await env.writeCase(
       task("add-tool", {
         output: {
@@ -102,7 +105,9 @@ describe("task cases", () => {
 
   it("gives the judge the live workspace only when the case sets judge.workspaceAccess", async () => {
     const env = await makeEnv();
-    await env.writeLocalTemplate("react-app", { "package.json": PACKAGE_JSON });
+    await env.writeBaseProject("projects/react-app", {
+      "package.json": PACKAGE_JSON,
+    });
     await env.writeCase(
       task("add-tool", {
         output: {
@@ -143,7 +148,9 @@ describe("task cases", () => {
 
   it("writes a per-case report with checks, judge verdicts, flow, final message and diff", async () => {
     const env = await makeEnv();
-    await env.writeLocalTemplate("react-app", { "package.json": PACKAGE_JSON });
+    await env.writeBaseProject("projects/react-app", {
+      "package.json": PACKAGE_JSON,
+    });
     await env.writeCase(
       task("reported", {
         output: {
@@ -171,7 +178,7 @@ describe("task cases", () => {
       "utf8",
     );
     expect(md).toContain("> Add an MCP tool");
-    expect(md).toContain('**Template:** `{"local":"react-app"}`');
+    expect(md).toContain("**Base project:** `projects/react-app`");
     expect(md).toContain("## fake/m: PASS");
     expect(md).toContain("- ✅ file src/tool.ts");
     expect(md).toContain("**Judge** (rubric score 100%)");
@@ -185,7 +192,9 @@ describe("task cases", () => {
 
   it("applies the judge threshold to the rubric score", async () => {
     const env = await makeEnv();
-    await env.writeLocalTemplate("react-app", { "package.json": PACKAGE_JSON });
+    await env.writeBaseProject("projects/react-app", {
+      "package.json": PACKAGE_JSON,
+    });
     await env.writeCase(
       task("half-review", {
         output: {
@@ -215,7 +224,9 @@ describe("task cases", () => {
 
   it("stops at the first failing stage: no commands or judge after a missing file", async () => {
     const env = await makeEnv();
-    await env.writeLocalTemplate("react-app", { "package.json": PACKAGE_JSON });
+    await env.writeBaseProject("projects/react-app", {
+      "package.json": PACKAGE_JSON,
+    });
     await env.writeCase(
       task("missing-file", {
         output: {
@@ -246,7 +257,9 @@ describe("task cases", () => {
 
   it("fails on a non-zero command exit, keeps the output tail and skips the remaining commands", async () => {
     const env = await makeEnv();
-    await env.writeLocalTemplate("react-app", { "package.json": PACKAGE_JSON });
+    await env.writeBaseProject("projects/react-app", {
+      "package.json": PACKAGE_JSON,
+    });
     await env.writeCase(
       task("broken-build", {
         output: {
@@ -271,7 +284,9 @@ describe("task cases", () => {
 
   it("reports a package.json dependency with the wrong range", async () => {
     const env = await makeEnv();
-    await env.writeLocalTemplate("react-app", { "package.json": PACKAGE_JSON });
+    await env.writeBaseProject("projects/react-app", {
+      "package.json": PACKAGE_JSON,
+    });
     await env.writeCase(
       task("wrong-range", {
         output: {
@@ -293,103 +308,11 @@ describe("task cases", () => {
     });
   });
 
-  it("seeds from an official template through the materializer", async () => {
-    const env = await makeEnv();
-    await env.writeCase(
-      task("from-template", {
-        input: { template: { official: "io-assist-react-packaged" } },
-        output: { deterministic: { files: ["README.md"] } },
-      }),
-    );
-    const materialized: string[] = [];
-    const workspace = new GitWorkspaceManager({
-      skillDir: env.skillDir,
-      localTemplatesDir: env.localTemplatesDir,
-      materialize: async (templateId, target) => {
-        materialized.push(templateId);
-        await mkdir(target, { recursive: true });
-        await writeFile(path.join(target, "README.md"), templateId);
-      },
-    });
-
-    const report = await runEval(
-      env.options(),
-      env.deps({ adapters: { fake: fakeAdapter() }, workspace }),
-    );
-
-    expect(materialized).toEqual(["io-assist-react-packaged"]);
-    expect(report.cases[0]!.pass).toBe(true);
-  });
-
-  it("fetches an official template once per eval run and seeds every run from that copy", async () => {
-    const env = await makeEnv();
-    await env.writeCase(
-      task("shared-template", {
-        input: { template: { official: "io-assist-react-packaged" } },
-        output: { deterministic: { files: ["README.md"] } },
-      }),
-    );
-    const materialized: string[] = [];
-    const seen: string[] = [];
-    const workspace = new GitWorkspaceManager({
-      skillDir: env.skillDir,
-      localTemplatesDir: env.localTemplatesDir,
-      materialize: async (templateId, target) => {
-        materialized.push(templateId);
-        await new Promise((r) => setTimeout(r, 50)); // others start while it's fetching
-        await mkdir(target, { recursive: true });
-        await writeFile(path.join(target, "README.md"), templateId);
-      },
-    });
-    const adapter = fakeAdapter(async (input) => {
-      seen.push(await readFile(path.join(input.workdir, "README.md"), "utf8"));
-      return {};
-    });
-
-    const report = await runEval(
-      env.options({ repeat: 3, concurrency: 3 }),
-      env.deps({ adapters: { fake: adapter }, workspace }),
-    );
-
-    expect(materialized).toEqual(["io-assist-react-packaged"]);
-    expect(seen).toEqual(Array(3).fill("io-assist-react-packaged"));
-    expect(report.cases[0]!.pass).toBe(true);
-  });
-
-  it("fails every run of a template that could not be fetched, without retrying", async () => {
-    const env = await makeEnv();
-    await env.writeCase(
-      task("broken-template", {
-        input: { template: { official: "missing" } },
-      }),
-    );
-    let calls = 0;
-    const workspace = new GitWorkspaceManager({
-      skillDir: env.skillDir,
-      localTemplatesDir: env.localTemplatesDir,
-      materialize: async () => {
-        calls++;
-        throw new Error("unknown template missing");
-      },
-    });
-
-    const report = await runEval(
-      env.options({ repeat: 2, concurrency: 1 }),
-      env.deps({ adapters: { fake: fakeAdapter() }, workspace }),
-    );
-
-    expect(calls).toBe(1);
-    expect(report.cases[0]!.runs.map((r) => r.error)).toEqual([
-      "unknown template missing",
-      "unknown template missing",
-    ]);
-  });
-
-  it("starts from an empty folder when there is no template", async () => {
+  it("starts from an empty folder when there is no base project", async () => {
     const env = await makeEnv();
     await env.writeCase(
       task("empty", {
-        input: { template: undefined },
+        input: { baseProject: undefined },
         output: { deterministic: { files: ["package.json"] } },
       }),
     );
@@ -408,8 +331,8 @@ describe("task cases", () => {
   it("records a workspace setup failure as a failed run", async () => {
     const env = await makeEnv();
     await env.writeCase(
-      task("no-template", {
-        input: { template: { local: "does-not-exist" } },
+      task("no-base-project", {
+        input: { baseProject: { localPath: "does-not-exist" } },
       }),
     );
 
@@ -422,9 +345,32 @@ describe("task cases", () => {
     expect(report.cases[0]!.runs[0]!.error).toBeTruthy();
   });
 
+  it("resolves a base project outside the evals folder relative to it", async () => {
+    const env = await makeEnv();
+    const outside = await mkdtemp(path.join(os.tmpdir(), "evals-outside-"));
+    await writeFile(path.join(outside, "README.md"), "outside");
+    await env.writeCase(
+      task("outside-base-project", {
+        input: {
+          baseProject: {
+            localPath: path.relative(env.root, outside).replaceAll("\\", "/"),
+          },
+        },
+        output: { deterministic: { files: ["README.md"] } },
+      }),
+    );
+
+    const report = await runEval(
+      env.options(),
+      env.deps({ adapters: { fake: fakeAdapter() } }),
+    );
+
+    expect(report.cases[0]!.pass).toBe(true);
+  });
+
   it("removes the temp workdir after the run", async () => {
     const env = await makeEnv();
-    await env.writeCase(task("cleanup", { input: { template: undefined } }));
+    await env.writeCase(task("cleanup", { input: { baseProject: undefined } }));
     let workdir = "";
     const adapter = fakeAdapter((input) => {
       workdir = input.workdir;
@@ -438,7 +384,7 @@ describe("task cases", () => {
 
   it("keeps the workdir with --keep-workdirs and reports where it is", async () => {
     const env = await makeEnv();
-    await env.writeCase(task("kept", { input: { template: undefined } }));
+    await env.writeCase(task("kept", { input: { baseProject: undefined } }));
     let workdir = "";
     const adapter = fakeAdapter((input) => {
       workdir = input.workdir;
@@ -446,7 +392,7 @@ describe("task cases", () => {
     });
     const workspace = new GitWorkspaceManager({
       skillDir: env.skillDir,
-      localTemplatesDir: env.localTemplatesDir,
+      evalsRoot: env.root,
       keep: true,
     });
 

@@ -38,7 +38,7 @@ npm run eval:calibrate                      # check the judge against human labe
 - runs count against your subscription's usage limits, so lower `--concurrency` for big suites;
 - it's for your own local runs only. Shared or CI setups should use an API key.
 
-**Testing another skill.** Set `EVAL_SKILL_DIR` to its folder. The `name` in its `SKILL.md` frontmatter (or the folder name, without one) becomes the install folder in each workspace and the name a run must load to count as triggered. The CLI prints `Skill under test: <name>` at the start. The cases in `evals/cases` and the comparison with the previous run or `baseline.json` aren't separated per skill, so pick cases written for that skill (`--case`, `--kind`) and don't approve a baseline from another skill's run. Official templates need the skill's `scripts/materialize-template.mjs`, which only `io-intelligence` has; use local templates otherwise.
+**Testing another skill.** Set `EVAL_SKILL_DIR` to its folder. The `name` in its `SKILL.md` frontmatter (or the folder name, without one) becomes the install folder in each workspace and the name a run must load to count as triggered. The CLI prints `Skill under test: <name>` at the start. The cases in `evals/cases` and the comparison with the previous run or `baseline.json` aren't separated per skill, so pick cases written for that skill (`--case`, `--kind`) and don't approve a baseline from another skill's run.
 
 If credentials that the selected cases need are missing, the run stops before anything starts. On macOS the login lives in the Keychain and isn't checked up front; a missing login shows up as a failed run instead.
 
@@ -83,9 +83,9 @@ sequenceDiagram
     participant C as Checks
     participant J as Judge (Opus 5.5)
 
-    E->>W: prepare(input.template, skill install path, withSkill)
+    E->>W: prepare(input.baseProject, skill install path, withSkill)
     W-->>E: temp workdir (seeded, skill copied in, git commit of start state)
-    E->>A: run(input.prompt, model, workdir, network, limits)
+    E->>A: run(input.prompt, model, workdir, limits)
     A-->>E: final message, transcript, flow, skillTriggered, cost, stop reason
     E->>C: agent finished? skill triggered? text / flow checks
     alt task case and checks pass so far
@@ -134,7 +134,7 @@ Every case has the same three parts: settings at the top level, `input` (what th
   "targets": ["claude-code/claude-sonnet-5-5"],
   "input": {
     "prompt": "Can I make Code Mode ask me before it submits a payment?",
-    "template": { "local": "io-assist-react-mcp" }
+    "baseProject": { "localPath": "templates/io-assist-react-mcp" }
   },
   "output": {
     "deterministic": {
@@ -163,7 +163,6 @@ Every case has the same three parts: settings at the top level, `input` (what th
 | `note` | | | Free text for humans (where the case came from, what it expects). JSON has no comments, so use this instead. Ignored by the engine |
 | `kind` | ✅ | | `trigger`, `answer` or `task` |
 | `targets` | ✅ | | Where the case runs: `claude-code/<model>`, `codex/<model>` |
-| `network` | | `true` | `false` blocks web access, to test the bundled references alone. `{ "allow": ["example.com"] }` adds hosts to the allowlist (enforced in [container runs](#container-isolation); on the host it means `true`) |
 | `repeat` | | 3 (or `--repeat`) | Runs per target |
 | `passThreshold` | | ⅔ for trigger, 1 otherwise | Fraction of runs that must pass |
 | `maxTurns` / `timeoutMs` | | 15 / 3 min (task: 40 / 10 min) | Per-run limits |
@@ -173,10 +172,10 @@ Every case has the same three parts: settings at the top level, `input` (what th
 | Field | Required | Meaning |
 |---|---|---|
 | `prompt` | ✅ | The single message sent to the agent |
-| `template` | | The project the agent starts in. `{ "official": "<id>" }` fetches an official template with the skill's own `materialize-template.mjs` (needs network access and Git). `{ "local": "<name>" }` copies `evals/templates/<name>`. Omitted: an empty folder |
+| `baseProject` | | The project the agent starts in. `{ "localPath": "<path>" }` copies that folder into the workdir. The path is relative to `evals/` and may lead out of it: `templates/io-assist-react-mcp`, or `../../other-repo/app` for a project elsewhere on the machine. Omitted: an empty folder (just a `.gitignore`) |
 | `reply` | | What the simulated user answers when the agent asks a question (Claude Code's `AskUserQuestion`). Every question gets this reply as free text, so it can name an option's label or say anything else, e.g. `"Use your recommended defaults."` Omitted: questions come back unanswered, and the agent usually stops to wait. Codex has no question tool, so it ignores this field |
 
-Every run gets a fresh temp folder, seeded from the template, with the skill copied to where the tool discovers it and the starting state committed to a throwaway git repo, so the diff of what the agent changed is exact. The temp folder is named `project-XXXX`, so paths don't say "eval", and is created in `EVAL_WORKDIR_ROOT` (default: the OS temp folder). That folder must be outside the repository, because Node, TypeScript, Prettier, ESLint, npm and Claude Code search parent folders and would pick up `evals/node_modules` and the repo's configs. The repo has no remote and is deleted after the run. The starting commit is `eval: starting state` by `eval <eval@localhost>`. The diff is taken against that commit's hash, not `HEAD`, so changes the agent commits itself still count.
+Every run gets a fresh temp folder, seeded from the base project, with the skill copied to where the tool discovers it and the starting state committed to a throwaway git repo, so the diff of what the agent changed is exact. The temp folder is named `project-XXXX`, so paths don't say "eval", and is created in `EVAL_WORKDIR_ROOT` (default: the OS temp folder). That folder must be outside the repository, because Node, TypeScript, Prettier, ESLint, npm and Claude Code search parent folders and would pick up `evals/node_modules` and the repo's configs. The repo has no remote and is deleted after the run. The starting commit is `eval: starting state` by `eval <eval@localhost>`. The diff is taken against that commit's hash, not `HEAD`, so changes the agent commits itself still count.
 
 **`output.deterministic`**: checks with no model involved, all optional.
 
@@ -286,7 +285,7 @@ The checks run in this order, and the run fails at the first one that fails:
   "targets": ["claude-code/claude-sonnet-5-5"],
   "input": {
     "prompt": "Add an MCP tool \"getPortfolio\" to this app so io.Assist can call it.",
-    "template": { "official": "io-assist-react-packaged" }
+    "baseProject": { "localPath": "templates/io-assist-react-mcp" }
   },
   "output": {
     "deterministic": {
@@ -306,7 +305,7 @@ The checks run in this order, and the run fails at the first one that fails:
 
 The checks run in this order: agent finished → skill triggered → flow → files → `package.json` → commands (stopping at the first non-zero exit, and keeping the end of its output) → judge. Every run must pass.
 
-Template build commands differ: React uses `tsc -b && vite build`, Angular packaged uses `ng build`, Angular editable has its own script, and the vanilla template has no build step. List the right `commands` for each starting point.
+Build commands differ between base projects (React uses `tsc -b && vite build`, Angular `ng build`, a vanilla project may have no build step). List the right `commands` for each starting point.
 
 ---
 
@@ -346,7 +345,6 @@ classDiagram
 | Containment (host) | A permission guard (`canUseTool`) rejects file access and commands that point outside the workdir | Codex's own `workspace-write` sandbox |
 | Containment (`--isolation container`) | The container; the guard is off. The SDK starts `claude` in the container (`spawnClaudeCodeProcess`) | The container; `codex exec` runs there with `danger-full-access` |
 | Trigger detected by | A `Skill` tool call naming the skill under test | Any command that reads `<skill>/SKILL.md` (Codex has no explicit skill event) |
-| `network: false` | Removes `WebFetch`/`WebSearch` and blocks `curl`, `wget`, `iwr`, `git clone/fetch/pull` | Disables network access and web search |
 | Turn limit | Enforced | Not available in Codex; only the timeout applies |
 | Credentials | `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, or the local Claude Code login (`claude-auth.ts`) | `OPENAI_API_KEY` |
 | Cost | Reported by the SDK (an API-price estimate) | Calculated from token usage × `CODEX_PRICE_*`; otherwise "unknown" |
@@ -383,7 +381,7 @@ flowchart LR
 
 **What runs where.** Each unit gets a fresh container from the runner image. Inside it:
 
-- template setup;
+- base project setup;
 - the git starting commit;
 - the agent;
 - the case's `commands`;
@@ -400,24 +398,9 @@ The SDKs stay on your machine and start the agent's CLI inside the container thr
 
 Only credentials are passed in, by name, and so are the settings the SDK adds. Your host's own environment is never forwarded.
 
-**Network.** Containers sit on an internal Docker network whose only way out is the run's egress proxy, so tools that ignore proxy settings simply can't connect. The proxy allows hosts from `isolation.json` according to the case's `network` setting:
+**Network.** Containers sit on an internal Docker network whose only way out is the run's egress proxy, so tools that ignore proxy settings simply can't connect. The proxy lets every run reach the same hosts: the `allow` list in `isolation.json` (the model APIs, the npm registry, GitHub and the docs site). There's no fully open setting and no per-case setting. A blocked request fails at once with a 403 from the proxy. `mustFetch` still comes from the transcript, so flow results mean the same in both modes.
 
-| `network` | Allowed hosts |
-|---|---|
-| `true` (default) | `network.always` + `network.allow` |
-| `false` | `network.always` only (the model APIs and the npm registry) |
-| `{ "allow": ["example.com"] }` | `network.always` + `network.allow` + the case's hosts |
-
-There's no fully open setting. A blocked request fails at once with a 403 from the proxy. Every request is logged, and each run's hosts appear in the case report and `summary.json` (`network`). Hosts the proxy blocked are also printed in the progress lines. `mustFetch` still comes from the transcript, so flow results mean the same in both modes.
-
-**`isolation.json`**
-
-| Field | Meaning |
-|---|---|
-| `network.always` | Hosts every run may reach, `network: false` included |
-| `network.allow` | Extra hosts for `network: true` and `{ allow }` cases |
-
-Hosts are exact names (`github.com`) or subdomain wildcards (`*.example.com`, which doesn't match `example.com` itself).
+**`isolation.json`** has one field, `allow`: the hosts every container run may reach. Hosts are exact names (`github.com`) or subdomain wildcards (`*.example.com`, which doesn't match `example.com` itself).
 
 **Credentials.**
 
@@ -615,8 +598,7 @@ evals/results/<run-id>/            (gitignored)
 
 ```jsonc
 {
-  "version": 2,
-  "run":    { "id", "startedAt", "finishedAt", "durationSec", "options", "comparedTo", "resultsPath" },
+  "caseRun": { "id", "startedAt", "finishedAt", "durationSec", "options", "comparedTo", "resultsPath" },
   "totals": { "verdict": "fail", "cases": { "passed", "failed", "skipped" }, "runs": { "ran", "passed", "failed", "withoutSkill", "skipped" },
               "cost": { "usd", "incomplete", "byTarget" } },
   "cases": [{
@@ -625,7 +607,7 @@ evals/results/<run-id>/            (gitignored)
     "scores": { "pass", "trigger", "rubric" },        // shares 0..1, null when not measured
     "passThreshold",                                   // share of runs that must pass
     "rubricThreshold",                                 // share of rubric lines a run must pass; null without a rubric
-    "ran", "skipped", "network", "costUsd",
+    "ran", "skipped", "costUsd",
     "change": { "status": "regressed", "before": { "pass", "trigger", "rubric" }, "flow": { "added": 17, "removed": 4 } },  // step counts; steps in flows/<case>.md
     "oddRuns": [2],                                      // 1-based run numbers
     "oddFlows": [{ "run": 2, "added": [], "removed": ["read <skill>/references/mcp-integration.md"] }],  // odd runs only: steps vs the usual flow
@@ -635,7 +617,7 @@ evals/results/<run-id>/            (gitignored)
       "run": 1, "verdict", "stopReason", "turns", "costUsd",
       "trigger": { "triggered", "via" },
       "checks": { "passed", "failed", "results": [{ "name", "pass", "detail" }] },
-      "judge":  { "score", "results": [{ "criterion", "pass", "reason", "type" }] },   // type only for critical and report lines
+      "judge":  { "verdict": "pass" | "fail", "score", "results": [{ "criterion", "pass", "reason", "type" }] },   // type only for critical and report lines
       "files":  { "transcript", "workdir" },
       "flow":   [ /* steps, always last */ ]
     }],
@@ -645,7 +627,7 @@ evals/results/<run-id>/            (gitignored)
 }
 ```
 
-**`totals.cases` counts cases and `totals.runs` counts runs.** A case repeated 3 times with 2 passing runs shows as 1 failed case (task and answer cases need every run to pass) and as `runs: { ran: 3, passed: 2, failed: 1 }`. `passed` and `failed` count the with-skill runs. With `--without-skill`, the skill-removed runs are counted in `withoutSkill`, so `ran = passed + failed + withoutSkill`. Costs are rounded to 4 decimals and scores to 3. `change` is absent when there is nothing to compare with. Runs saved before this format (no `version`) are still read when they are the comparison reference.
+**`totals.cases` counts cases and `totals.runs` counts runs.** A case repeated 3 times with 2 passing runs shows as 1 failed case (task and answer cases need every run to pass) and as `runs: { ran: 3, passed: 2, failed: 1 }`. `passed` and `failed` count the with-skill runs. With `--without-skill`, the skill-removed runs are counted in `withoutSkill`, so `ran = passed + failed + withoutSkill`. Costs are rounded to 4 decimals and scores to 3. `change` is absent when there is nothing to compare with. `caseRun` is the whole eval invocation; `runs[]` are its single agent sessions. `judge.verdict` is the rubric's own verdict: `fail` when the score is below `rubricThreshold` or any critical line failed, so a run can have a passing score and still fail (look for a failed result with `"type": "critical"`). There's no format version: when the shape changes, the saved results are migrated.
 
 **Start with `reports/<case>.md`** to see what happened in a case. It links each run to its transcript file for the raw events, and graded runs to their `judge/` file ("What the judge saw"). Diffs over 20,000 characters are cut in the report; the transcript has the full diff.
 
@@ -671,9 +653,9 @@ Odd flows among repeats (see flows/<case>.md):
 ```
 evals/
 ├── cases/                    your JSON cases
-├── templates/                local starting projects (input.template.local)
+├── templates/                starting projects (input.baseProject.localPath is relative to evals/)
 ├── baseline.json             approved reference (committed, once you approve a run)
-├── isolation.json            network allowlists for --isolation container
+├── isolation.json            network allowlist for --isolation container
 ├── docker/                   compose.yaml (the container environment), the runner Dockerfile and the egress proxy (proxy.mjs)
 ├── calibration/              judge calibration items: frozen runs with human labels (committed)
 ├── src/
@@ -701,7 +683,7 @@ evals/
 │   ├── flow/                 normalize.ts, claude-flow.ts, codex-flow.ts, compare.ts
 │   ├── checks/               matcher.ts, checks.ts, command-runner.ts
 │   ├── judge/                anthropic-judge.ts (Opus 5.5 through the Agent SDK; read-only workspace tools with workspaceAccess), compact-transcript.ts, judge-error.ts
-│   ├── workspace/            workspace.ts (seeds a box: template, skill, git start state, diff; caches official templates per run)
+│   ├── workspace/            workspace.ts (seeds a box: base project, skill, git start state, diff)
 │   ├── sandbox/              host-sandbox.ts and container-sandbox.ts (where runs happen), docker-cli.ts, runner-image.ts, isolation-config.ts, credentials.ts
 │   ├── calibration/          store.ts, add-items.ts (freeze runs), calibrate.ts (recorded or replayed), score.ts, evidence-markdown.ts, calibration-report.ts
 │   └── report/               summary-file.ts, baseline.ts, console.ts, flow-markdown.ts, case-markdown.ts, judge-input-markdown.ts
@@ -734,7 +716,7 @@ flowchart TB
 
 ### Design conventions
 
-- **Singletons:** `ClaudeCodeAdapter`, `CodexAdapter` and `AnthropicJudge` hold no per-run state, so they have a private constructor and `getInstance()`. `GitWorkspaceManager` isn't a singleton: each instance is bound to a skill folder and a local templates folder.
+- **Singletons:** `ClaudeCodeAdapter`, `CodexAdapter` and `AnthropicJudge` hold no per-run state, so they have a private constructor and `getInstance()`. `GitWorkspaceManager` isn't a singleton: each instance is bound to a skill folder and the evals folder.
 - **Explicit visibility:** every class member is `public`, `private` or `readonly`. Stateless helpers inside classes are `private static`. In plain modules, "private" means not exported.
 - **Immutable data:** contracts are `readonly` throughout, including the arrays.
 
@@ -779,6 +761,5 @@ Candidates that support skills: OpenCode (`.claude/skills` and `.agents/skills`,
 - **Single-turn only.** The agent can ask questions, but nobody answers them. Write prompts with enough context.
 - **Network-dependent cases** depend on docs-ai.interop.io and GitHub being reachable. Check the transcript before treating a network-shaped failure as a skill regression.
 - **Codex:** no turn limit, cost needs `CODEX_PRICE_*`, and triggering is inferred from reading `SKILL.md`.
-- **On the host, `network: false`** doesn't block `npm install`. In a container it's enforced by the proxy (`npm install` still works: the registry is in `network.always`).
-- **Server-side web search bypasses the proxy.** Claude's `WebSearch` and Codex's `web_search` run on the model provider's servers, so in a container the allowlist doesn't limit them (`network: false` still turns them off). `WebFetch` and every command go through the proxy.
+- **Server-side web search bypasses the proxy.** Claude's `WebSearch` and Codex's `web_search` run on the model provider's servers, so in a container the allowlist doesn't limit them. `WebFetch` and every command go through the proxy.
 - **Container mode on Windows and macOS** runs Linux containers inside Docker Desktop's VM, so tools in the container are the Linux builds. A case whose commands only work on Windows won't pass there.

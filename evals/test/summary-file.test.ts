@@ -48,7 +48,6 @@ const report: Evals.Report.RunReport = {
       target: run.target,
       prompt: "Add a tool.",
       reply: "Use your recommended defaults.",
-      network: true,
       pass: false,
       threshold: 1,
       rubricThreshold: 0.8,
@@ -103,9 +102,12 @@ describe("summary.json", () => {
   const summary = toSummaryFile(report);
 
   it("puts the run and totals first, with rounded numbers", () => {
-    expect(summary.version).toBe(2);
-    expect(summary.run).toMatchObject({ id: report.runId, durationSec: 113 });
-    expect(summary.run.comparedTo).toEqual(report.reference);
+    expect(summary).not.toHaveProperty("version");
+    expect(summary.caseRun).toMatchObject({
+      id: report.runId,
+      durationSec: 113,
+    });
+    expect(summary.caseRun.comparedTo).toEqual(report.reference);
     expect(summary.totals).toEqual({
       verdict: "fail",
       cases: { passed: 0, failed: 1, skipped: 0 },
@@ -156,6 +158,7 @@ describe("summary.json", () => {
       trigger: { triggered: true, via: "skill-tool" },
       checks: { passed: 1, failed: 1 },
       judge: {
+        verdict: "fail",
         score: 0,
         results: [
           { criterion: "Enables Code Mode", pass: false, reason: "empty diff" },
@@ -173,9 +176,39 @@ describe("summary.json", () => {
     expect(Object.keys(r).at(-1)).toBe("flow");
   });
 
-  it("reads back the same baseline entries from the new and the old format", () => {
+  it("fails the judge verdict on a failed critical line, even when the score passes", () => {
+    const graded = (
+      judge: Evals.Judge.Line[],
+      rubricScore: number,
+    ): Evals.Summary.Run["judge"] =>
+      toSummaryFile({
+        ...report,
+        cases: [
+          { ...report.cases[0]!, runs: [{ ...run, judge, rubricScore }] },
+        ],
+      }).cases[0]!.runs[0]!.judge;
+    const ok = (text: string): Evals.Judge.Line => ({
+      text,
+      pass: true,
+      reason: "yes",
+    });
+    const critical: Evals.Judge.Line = {
+      text: "Keeps server-side validation",
+      pass: false,
+      reason: "removed it",
+      type: "critical",
+    };
+    // 4 of 5 = 0.8 meets the 0.8 threshold, but the failed critical line fails the run.
+    expect(
+      graded([ok("a"), ok("b"), ok("c"), ok("d"), critical], 0.8),
+    ).toMatchObject({ verdict: "fail", score: 0.8 });
+    expect(graded([ok("a"), ok("b"), ok("c"), ok("d")], 1)!.verdict).toBe(
+      "pass",
+    );
+  });
+
+  it("reads back the baseline entries and options", () => {
     const fromNew = summaryEntries(summary);
-    const fromOld = summaryEntries(report);
     expect(fromNew).toEqual([
       {
         caseId: "add",
@@ -189,7 +222,6 @@ describe("summary.json", () => {
         flows: [steps],
       },
     ]);
-    expect(fromOld).toEqual([{ ...fromNew[0], costUsd: 0.5660585 }]);
-    expect(summaryOptions(summary)).toEqual(summaryOptions(report));
+    expect(summaryOptions(summary)).toEqual(report.options);
   });
 });

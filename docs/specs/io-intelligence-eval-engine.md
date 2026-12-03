@@ -30,7 +30,7 @@ Each case runs several times, because results vary between runs. The engine prin
 10. As a skill author, I want an LLM judge to grade answers against a rubric I write, so that subtler correctness ("explains that io.Assist discovers the tool") is checked too.
 11. As a skill author, I want the judge to mark each rubric line pass or fail with a one-line reason, so that I know exactly which expectation was missed and why.
 12. As a skill author, I want the judge to see the final output and the transcript, so that it can judge whether the answer was grounded in what the agent actually did.
-13. As a skill author, I want cases to start from a chosen state (an official template, a local template folder in the repo, or an empty folder), so that I can test both scaffolding from scratch and extending an existing project.
+13. As a skill author, I want cases to start from a chosen state (a base project folder in the repo, or an empty folder), so that I can test both scaffolding from scratch and extending an existing project.
 14. As a skill author, I want task cases to check that expected files exist, so that structural mistakes are caught cheaply.
 15. As a skill author, I want task cases to check `package.json` for expected `@interopio/*` dependencies, so that wrong or missing packages are caught.
 16. As a skill author, I want task cases to run a list of commands (install, type-check, build) and fail on a non-zero exit, so that I know the generated project actually builds.
@@ -43,7 +43,7 @@ Each case runs several times, because results vary between runs. The engine prin
 23. As a skill author, I want each case to state which targets it applies to, so that a case doesn't run where it doesn't make sense.
 24. As a skill author, I want the targets field to be required, so that I always make a deliberate choice about where a case runs.
 25. As a skill author, I want targets named as tool + model pairs, so that results are never mistaken for a property of the model alone.
-26. As a skill author, I want cases to allow network access by default and to be able to turn it off per case, so that I can test the skill as designed (reading the docs site and fetching templates) and also check that the bundled references are enough on their own.
+26. As a skill author, I want cases to have network access, so that I can test the skill as designed (reading the docs site and fetching templates).
 27. As a skill author, I want to run the Claude target with a model I choose by flag (Sonnet 5.5 by default), so that I can test against what users run.
 28. As a skill author, I want to run cases against GPT models through Codex, so that I know whether the skill works for Codex users.
 29. As a skill author, I want the skill installed where each tool discovers it (the Claude skills folder for Claude Code, the agents skills folder for Codex), so that discovery is tested realistically.
@@ -82,6 +82,12 @@ Each case runs several times, because results vary between runs. The engine prin
 62. As a skill author, I want approved flows committed together with the baseline by the same approve step, so that one reviewable reference covers both results and flows.
 63. As a skill author, I want a readable markdown flow file per case in the results folder, showing all runs and targets side by side with odd runs highlighted, so that I can inspect corner cases without opening raw transcripts.
 64. As a skill author, I want flow differences summarized in the console output, so that I notice them without opening the flow files.
+65. As a skill author, I want an opt-in `--isolation container` mode that runs each unit in a fresh Docker container (base project setup, agent, check commands and diff inside it), so that an agent run can't touch my machine and every machine runs the same toolchain.
+66. As a skill author, I want container runs to reach only the hosts allowlisted in `isolation.json`, through an egress proxy, so that an agent can't contact anything else.
+67. As a skill author, I want Claude Code and Codex contained by the same container boundary in container mode, so that their results are comparable.
+68. As a skill author, I want host and container results never compared with each other, so that a change of isolation isn't mistaken for a skill regression.
+69. As a skill author, I want to reopen a kept container workspace in the same isolated environment (`npm run eval:shell`), so that I can inspect or rebuild an agent's output without running it on my machine.
+70. *(Dropped: the engine no longer fetches official templates; a case starts from a base project folder in the repo, or an empty folder.)*
 
 ## Implementation Decisions
 
@@ -94,7 +100,7 @@ Each case runs several times, because results vary between runs. The engine prin
 **Modules**
 - **Case loader:** discovers case JSON files, validates them against the case schema (Zod), applies defaults, and expands each case × target × repeat into run units. Fails the whole run immediately on any invalid case.
 - **Engine (the single test seam):** `runEval(options, deps) → RunReport`, where `deps` supplies the adapters (keyed by tool name) and the judge, plus optional clock and filesystem. It handles filtering, scheduling with concurrency, workspace preparation, adapter calls, checks, judging, aggregation, the cost cap, the baseline comparison and writing results. Everything outside the process comes in through `deps`.
-- **Workspace manager:** creates a fresh temp folder per run unit and seeds it from the case's `input.template` (an official template through the skill's own template materializer, a local template folder, or empty). It installs the working copy of the skill where the target's tool discovers it, removes it for `--without-skill` runs, and records the starting state so a diff can be produced at the end.
+- **Workspace manager:** creates a fresh temp folder per run unit and seeds it from the case's `input.baseProject` (a folder copied from `localPath`, relative to `evals/`, or empty). It installs the working copy of the skill where the target's tool discovers it, removes it for `--without-skill` runs, and records the starting state so a diff can be produced at the end.
 - **Agent adapters:** one per tool, all implementing the same interface:
 
   ```ts
@@ -104,7 +110,7 @@ Each case runs several times, because results vary between runs. The engine prin
     skillInstallPath: string;                 // relative to workdir
     run(input: {
       prompt: string; model: string; workdir: string;
-      network: boolean; maxTurns: number; timeoutMs: number;
+      maxTurns: number; timeoutMs: number;
     }): Promise<{
       finalMessage: string;
       transcript: TranscriptEvent[];          // normalized across tools
@@ -118,6 +124,7 @@ Each case runs several times, because results vary between runs. The engine prin
 
   - **Claude Code adapter:** only the project setting source, so nothing at user level loads. A `canUseTool` guard rejects file writes and Bash commands that point outside the workdir. Triggering is detected from a Skill tool call naming `io-intelligence`.
   - **Codex adapter:** `workspace-write` sandbox limited to the workdir, model chosen per target. Triggering is detected from any command execution that touches the installed skill's `SKILL.md`. This rule lives in exactly one function.
+  - **Container isolation (`--isolation container`, opt-in):** a `Sandbox` seam decides where a run's processes and files live. The host sandbox is a temp folder. The container sandbox is described by one Docker Compose file (`evals/docker/compose.yaml`), with one Compose project per eval run: an internal network whose only exit is an allowlisting egress proxy (hosts from `isolation.json`), and a fresh, hardened runner container per unit, added by scaling the `runner` service (non-root, all capabilities dropped, read-only root, CPU/memory/PID limits). The SDKs stay on the host. Claude Code is started in the container through `spawnClaudeCodeProcess` with the path guard off. Codex runs `codex exec` in the container with `danger-full-access`. Only credentials and SDK-set variables are forwarded, by name. The workdir is copied out without `node_modules` for the judge and `--keep-workdirs`. Each run records its `isolation`, and baselines only compare runs of the same isolation. Claude credentials are an env-var token, falling back to copying the login file (not possible on macOS); env-var only is the target.
 - **Flow extractor:** each adapter maps its tool's raw transcript into a normalized **flow snapshot**, an ordered list of key steps only:
 
   ```ts
@@ -154,11 +161,10 @@ id: string                      # unique
 note: string                    # optional free text for humans; ignored by the engine
 kind: trigger | answer | task
 targets: [claude-code/<model>, codex/<model>]   # required, non-empty
-network: true                   # default true
 repeat / passThreshold / maxTurns / timeoutMs: optional per-case overrides
 input:                          # what the agent gets
   prompt: string                # single turn in v1
-  template: { official: <template id> } | { local: <name in evals/templates/> }   # optional; omitted = empty folder
+  baseProject: { localPath: <folder relative to evals/> }   # optional; omitted = empty folder
 output:                         # what is checked afterwards
   deterministic:                # no model involved
     expectSkill: true           # default true; false = negative case
@@ -228,14 +234,15 @@ output:                         # what is checked afterwards
 - HTML reports and a web viewer.
 - Generated or synthetic test cases; v1 cases are hand-written by the skill owner.
 - Distractor skills to test triggering against competition.
-- Docker or WSL2 isolation.
+- WSL2 isolation, microVM sandboxes (Docker Sandboxes, Firecracker, gVisor) and cloud sandboxes (E2B, Modal, Vercel). Container isolation uses plain Docker; these remain options if a stronger boundary or parallel scale is needed.
+- Injecting credentials at the proxy so they never enter the container.
 - Strict snapshot testing, where any flow difference fails a case.
 - Snapshotting every tool call; the full detail stays in the saved transcripts only.
 
 ## Further Notes
 
 - Results always describe a tool + model pair, never a model on its own. A worse Codex + GPT result can't be put down to Codex or to GPT without a grid run, which is out of scope.
-- The skill expects network access (the docs site, `llms.txt`, and GitHub for template materialization). Network-on cases therefore depend on external availability. A failure that looks network-related should be checked against the transcript before being treated as a skill regression.
+- The skill expects network access (the docs site, `llms.txt`, and GitHub for template materialization). Cases therefore depend on external availability. A failure that looks network-related should be checked against the transcript before being treated as a skill regression.
 - Every template ships with an empty agent server URL. This doesn't affect build checks, but it is one more reason runtime checks are out of scope.
 - Template build commands differ: the React templates use the TypeScript build plus Vite, Angular packaged uses the Angular CLI, Angular editable uses a custom build script, and the vanilla template has no build script. Task cases must list the right commands for their starting point.
 - Cost depends heavily on task cases (installs and builds over many turns). Start the case set small, around 20–30 cases plus about 10 negative trigger prompts, and grow it.

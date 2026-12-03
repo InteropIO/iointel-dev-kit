@@ -8,8 +8,8 @@
   "input": {
     "prompt": "Can I make Code Mode ask me before it submits a payment? If so, please set it up.",
     "reply": "Show me a confirmation in the app with the payment details before any submit_payment call goes through, and block it if I decline. Use your recommended defaults for everything else.",
-    "template": {
-      "local": "io-assist-react-mcp"
+    "baseProject": {
+      "localPath": "templates/io-assist-react-mcp"
     }
   },
   "output": {

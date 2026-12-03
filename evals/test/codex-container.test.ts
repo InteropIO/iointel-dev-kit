@@ -43,7 +43,6 @@ const input = (box: Evals.Sandbox.Box): Evals.Agent.RunInput => ({
   model: "gpt-5-codex",
   workdir: box.workdir,
   skillInstallPath: ".agents/skills/io-intelligence",
-  network: false,
   maxTurns: 10,
   timeoutMs: 60_000,
   box,
@@ -87,7 +86,7 @@ describe("Codex in a container", () => {
       "/home/node/project/work",
       "--skip-git-repo-check",
       "--config",
-      'web_search="disabled"',
+      'web_search="live"',
       "--config",
       'approval_policy="never"',
     ]);

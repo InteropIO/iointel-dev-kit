@@ -27,10 +27,18 @@ export function rubricThresholdOf(c: Evals.Cases.Case): number {
  * line failed. Ungraded runs and rubrics of only "report" lines pass.
  */
 export function meetsRubric(c: Evals.Cases.Case, grading: Grading): boolean {
+  return rubricPasses(grading.score, grading.lines, rubricThresholdOf(c));
+}
+
+/** The rubric verdict from a score, its lines and the threshold: no critical failure, and the score reaches the threshold. */
+export function rubricPasses(
+  score: number | null | undefined,
+  lines: readonly Evals.Judge.Line[] | undefined,
+  threshold: number,
+): boolean {
   return (
-    !failedCritical(grading.lines) &&
-    (grading.score === undefined ||
-      grading.score >= rubricThresholdOf(c) - EPSILON)
+    !failedCritical(lines) &&
+    (score === undefined || score === null || score >= threshold - EPSILON)
   );
 }
 

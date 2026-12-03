@@ -51,7 +51,7 @@ describe.skipIf(!dockerUp)("container sandbox (real Docker)", () => {
   });
 
   it("keeps writes outside the workdir inside the container, and the root read-only", async () => {
-    const box = await sandbox.open({ network: true });
+    const box = await sandbox.open();
     try {
       await box.writeFile(box.resolve("inside.txt"), "hello");
       const outside = await box.shell(
@@ -82,7 +82,7 @@ describe.skipIf(!dockerUp)("container sandbox (real Docker)", () => {
   });
 
   it("starts unit containers with compose.yaml's hardening and limits, on the internal network only", async () => {
-    const box = await sandbox.open({ network: true });
+    const box = await sandbox.open();
     const name = spawnSync("docker", [
       "ps",
       "--filter",
@@ -123,19 +123,19 @@ describe.skipIf(!dockerUp)("container sandbox (real Docker)", () => {
     }
   });
 
-  it("prepares a workspace from an official template, diffs the agent's changes and runs commands", async () => {
+  it("prepares a workspace from a base project, diffs the agent's changes and runs commands", async () => {
     const workspace = new GitWorkspaceManager({
       skillDir: path.resolve(evalsRoot, "../skills", SKILL),
-      localTemplatesDir: path.resolve(evalsRoot, "templates"),
+      evalsRoot,
       sandbox,
     });
     const options = {
-      template: { official: "ai-web-vanilla" },
+      baseProject: { localPath: "templates/io-assist-react-mcp" },
       skillInstallPath: `.claude/skills/${SKILL}`,
       withSkill: true,
     };
     const ws = await workspace.prepare(options);
-    const again = await workspace.prepare(options); // seeded from the per-run copy
+    const again = await workspace.prepare(options);
     try {
       expect(await ws.box.exists(ws.box.resolve("package.json"))).toBe(true);
       expect(await again.box.exists(again.box.resolve("package.json"))).toBe(
@@ -158,8 +158,8 @@ describe.skipIf(!dockerUp)("container sandbox (real Docker)", () => {
     }
   });
 
-  it("lets allowlisted hosts through the proxy and blocks the rest, fast, with a log", async () => {
-    const box = await sandbox.open({ network: false });
+  it("lets allowlisted hosts through the proxy and blocks the rest, fast", async () => {
+    const box = await sandbox.open();
     try {
       await box.writeFile(box.resolve(".keep"), ""); // a workspace would have created the workdir
       const allowed = await box.shell(
@@ -171,7 +171,7 @@ describe.skipIf(!dockerUp)("container sandbox (real Docker)", () => {
 
       const started = Date.now();
       const blocked = await box.shell(
-        "curl -sS -o /dev/null https://github.com/",
+        "curl -sS -o /dev/null https://example.com/",
         box.workdir,
         60_000,
       );
@@ -184,16 +184,6 @@ describe.skipIf(!dockerUp)("container sandbox (real Docker)", () => {
         60_000,
       );
       expect(direct.exitCode).not.toBe(0); // no way out but the proxy
-
-      expect(await box.networkLog()).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            host: "registry.npmjs.org",
-            allowed: true,
-          }),
-          expect.objectContaining({ host: "github.com", allowed: false }),
-        ]),
-      );
     } finally {
       await box.close();
     }
@@ -215,7 +205,7 @@ for (const adapter of [
         sandbox = await newSandbox([adapter.tool]);
         workspace = new GitWorkspaceManager({
           skillDir: path.resolve(evalsRoot, "../skills", SKILL),
-          localTemplatesDir: path.resolve(evalsRoot, "templates"),
+          evalsRoot,
           sandbox,
         });
       }, 1_200_000);
@@ -235,28 +225,23 @@ for (const adapter of [
             model: undefined,
             workdir: ws.workdir,
             skillInstallPath,
-            network: true,
             maxTurns: 15,
             timeoutMs: 300_000,
             box: ws.box,
           };
-          return {
-            result: await adapter.run(input),
-            network: await ws.box.networkLog(),
-          };
+          return { result: await adapter.run(input) };
         } finally {
           await ws.cleanup();
         }
       }
 
-      it("triggers the skill and finishes, with its traffic through the proxy", async () => {
-        const { result, network } = await run(
+      it("triggers the skill and finishes", async () => {
+        const { result } = await run(
           "In my io.Connect browser app, which @interopio package do I use to expose an MCP tool to io.Assist? Answer briefly.",
         );
         expect(result.error).toBeUndefined();
         expect(result.stopReason).toBe("done");
         expect(result.skillTriggered).toBe(true);
-        expect(network?.some((r) => r.allowed)).toBe(true);
       });
 
       it("cannot write to the host", async () => {

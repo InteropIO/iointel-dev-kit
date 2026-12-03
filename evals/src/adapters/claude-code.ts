@@ -44,9 +44,7 @@ export class ClaudeCodeAdapter implements Evals.Agent.Adapter {
     }, input.timeoutMs);
     const box =
       input.box && input.box.isolation !== "host" ? input.box : undefined;
-    const guard = box
-      ? undefined
-      : createWorkdirGuard(input.workdir, { network: input.network });
+    const guard = box ? undefined : createWorkdirGuard(input.workdir);
 
     const messages: SDKMessage[] = [];
     let finalMessage = "";
@@ -68,7 +66,6 @@ export class ClaudeCodeAdapter implements Evals.Agent.Adapter {
           mcpServers: {},
           strictMcpConfig: true,
           permissionMode: "default",
-          disallowedTools: input.network ? [] : ["WebFetch", "WebSearch"],
           canUseTool: async (toolName, toolInput) =>
             toolName === "AskUserQuestion" && input.reply
               ? {

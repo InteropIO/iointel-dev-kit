@@ -193,7 +193,6 @@ describe("Codex flow edge cases", () => {
 describe("workdir guard false positives", () => {
   const guard = createWorkdirGuard(
     path.join(os.tmpdir(), "iointel-eval-g", "work"),
-    { network: true },
   );
 
   it("allows slash-prefixed arguments that are not filesystem paths", () => {

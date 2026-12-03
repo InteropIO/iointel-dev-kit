@@ -22,7 +22,7 @@ async function prepare(workdirRoot?: string) {
   await writeFile(path.join(skillDir, "SKILL.md"), "---\nname: s\n---\n");
   const manager = new GitWorkspaceManager({
     skillDir,
-    localTemplatesDir: path.join(root, "templates"),
+    evalsRoot: root,
     ...(workdirRoot ? { workdirRoot } : {}),
   });
   return manager.prepare({

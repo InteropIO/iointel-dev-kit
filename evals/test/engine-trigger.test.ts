@@ -35,14 +35,13 @@ describe("trigger cases", () => {
     expect(adapter.calls[0]).toMatchObject({
       prompt: "prompt for mcp-tool",
       model: "model-a",
-      network: true,
       maxTurns: 15,
       timeoutMs: 180_000,
     });
     const summary = JSON.parse(
       await readFile(path.join(report.resultsPath, "summary.json"), "utf8"),
     );
-    expect(summary.version).toBe(2);
+    expect(summary).not.toHaveProperty("version");
     expect(summary.cases[0].id).toBe("mcp-tool");
     await access(
       path.join(report.resultsPath, report.cases[0]!.runs[0]!.transcriptFile!),

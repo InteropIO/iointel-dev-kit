@@ -1,5 +1,3 @@
-import { cp, mkdtemp, rm } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import type { Evals } from "../shared/contracts.js";
 import type { GitWorkspaceOptions } from "../shared/types.js";
@@ -11,10 +9,7 @@ import { HostSandbox } from "../sandbox/host-sandbox.js";
  * diff is exact. The diff is taken against that commit's hash, not HEAD, so it still holds if the
  * agent commits. Everything goes through the box, so the same steps work on the host and in a container.
  *
- * Official templates are fetched once per eval run: the first run that needs one materializes it,
- * a copy is kept on the host, and every other run of that template is seeded from the copy.
- *
- * Not a singleton: each instance is bound to a skill folder and local templates folder, and tests
+ * Not a singleton: each instance is bound to a skill folder and an evals folder, and tests
  * create one per isolated environment. The CLI creates one per eval run.
  */
 export class GitWorkspaceManager implements Evals.Workspace.Manager {
@@ -42,9 +37,6 @@ export class GitWorkspaceManager implements Evals.Workspace.Manager {
 
   private readonly sandbox: Evals.Sandbox.Provider;
   public readonly isolation: Evals.Sandbox.Isolation;
-  /** Official template id → host folder holding it, fetched once. A failure stays cached too. */
-  private readonly templates = new Map<string, Promise<string>>();
-  private templateCacheDir: Promise<string> | undefined;
 
   public constructor(private readonly options: GitWorkspaceOptions) {
     this.sandbox =
@@ -62,22 +54,16 @@ export class GitWorkspaceManager implements Evals.Workspace.Manager {
 
   public async stop(): Promise<void> {
     await this.sandbox.stop?.();
-    const cacheDir = await this.templateCacheDir?.catch(() => undefined);
-    this.templates.clear();
-    this.templateCacheDir = undefined;
-    if (cacheDir && !this.options.keep)
-      await rm(cacheDir, { recursive: true, force: true, maxRetries: 3 });
   }
 
   public async prepare({
-    template,
+    baseProject,
     skillInstallPath,
     withSkill,
-    network = true,
   }: Evals.Workspace.PrepareOptions): Promise<Evals.Workspace.Prepared> {
-    const box = await this.sandbox.open({ network });
+    const box = await this.sandbox.open();
     try {
-      await this.seed(box, template);
+      await this.seed(box, baseProject);
       await GitWorkspaceManager.ensureGitignore(box);
       const skillRel = skillInstallPath.replaceAll("\\", "/");
       if (withSkill)
@@ -110,85 +96,18 @@ export class GitWorkspaceManager implements Evals.Workspace.Manager {
     }
   }
 
+  /** Copies the case's base project into the workdir; without one the workdir starts empty. */
   private async seed(
     box: Evals.Sandbox.Box,
-    template: Evals.Workspace.Template | undefined,
+    baseProject: Evals.Workspace.BaseProject | undefined,
   ): Promise<void> {
-    if (template && "official" in template) {
-      await this.seedOfficial(box, template.official);
-    } else if (template) {
-      await box.copyIn(
-        path.resolve(this.options.localTemplatesDir, template.local),
-        box.workdir,
-      );
-    }
-    // No template: the workdir starts empty. ensureGitignore always writes .gitignore, creating it.
+    if (!baseProject) return; // ensureGitignore always writes .gitignore, creating the workdir
+    // Relative to the evals folder, and may lead out of it ("../../other-repo/app").
+    await box.copyIn(
+      path.resolve(this.options.evalsRoot, baseProject.localPath),
+      box.workdir,
+    );
   }
-
-  /**
-   * Each template is fetched once, in a box of its own that may reach every host on the global
-   * allowlist, so the fetch neither depends on the first case's network setting nor shows up in a
-   * run's network log. Every run is then seeded from the host copy. Runs that start while it's being
-   * fetched wait for it. A failed fetch fails every run of that template with the same error, without retrying.
-   */
-  private async seedOfficial(
-    box: Evals.Sandbox.Box,
-    templateId: string,
-  ): Promise<void> {
-    let fetched = this.templates.get(templateId);
-    if (!fetched) {
-      fetched = this.fetchTemplate(templateId);
-      fetched.catch(() => {}); // awaited below, and by every later run of this template
-      this.templates.set(templateId, fetched);
-    }
-    await box.copyIn(await fetched, box.workdir);
-  }
-
-  private async fetchTemplate(templateId: string): Promise<string> {
-    const box = await this.sandbox.open({ network: true });
-    try {
-      const materialize =
-        this.options.materialize ?? this.materializeWithSkillScript;
-      await materialize(templateId, box.workdir, box);
-      await box.sync(); // a container's workdir is now in box.hostWorkdir too
-      const dir = path.join(await this.cacheDir(), templateId);
-      await cp(box.hostWorkdir, dir, { recursive: true });
-      return dir;
-    } finally {
-      await box.close();
-    }
-  }
-
-  private cacheDir(): Promise<string> {
-    return (this.templateCacheDir ??= mkdtemp(
-      path.join(this.options.workdirRoot ?? os.tmpdir(), "eval-templates-"),
-    ));
-  }
-
-  /**
-   * The skill's own materializer. On the host it runs from the skill folder; in a container the
-   * skill folder is copied in first, outside the workdir, so the agent never sees the copy.
-   */
-  private readonly materializeWithSkillScript: Evals.Workspace.TemplateMaterializer =
-    async (templateId, target, box) => {
-      if (!box) throw new Error("the skill's materializer needs a box");
-      let skillDir = this.options.skillDir;
-      if (box.isolation !== "host") {
-        skillDir = `${box.root}/.template-tool`;
-        await box.copyIn(this.options.skillDir, skillDir);
-      }
-      const script =
-        box.isolation === "host"
-          ? path.join(skillDir, "scripts", "materialize-template.mjs")
-          : `${skillDir}/scripts/materialize-template.mjs`;
-      await box.exec(
-        box.isolation === "host" ? process.execPath : "node",
-        [script, "--template", templateId, "--target", target],
-        { cwd: box.root },
-      );
-      if (box.isolation !== "host")
-        await box.exec("rm", ["-rf", skillDir], { cwd: box.root });
-    };
 
   /** Everything that differs from the starting commit, committed by the agent or not. */
   private static async diff(

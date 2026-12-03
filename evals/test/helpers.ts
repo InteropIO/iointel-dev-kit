@@ -13,10 +13,10 @@ export interface TestEnv {
   resultsDir: string;
   baselineFile: string;
   skillDir: string;
-  localTemplatesDir: string;
   writeCase(c: Record<string, unknown>): Promise<void>;
-  writeLocalTemplate(
-    name: string,
+  /** Writes a base project folder at `<root>/<localPath>`. */
+  writeBaseProject(
+    localPath: string,
     files: Record<string, string>,
   ): Promise<void>;
   options(extra?: Partial<Evals.Engine.Options>): Evals.Engine.Options;
@@ -33,7 +33,6 @@ export async function makeEnv(): Promise<TestEnv> {
     resultsDir: path.join(root, "results"),
     baselineFile: path.join(root, "baseline.json"),
     skillDir: path.join(root, "skill"),
-    localTemplatesDir: path.join(root, "templates"),
   };
   await mkdir(env.casesDir, { recursive: true });
   await mkdir(env.skillDir, { recursive: true });
@@ -51,9 +50,9 @@ export async function makeEnv(): Promise<TestEnv> {
         JSON.stringify(c, null, 2),
       );
     },
-    async writeLocalTemplate(name, files) {
+    async writeBaseProject(localPath, files) {
       for (const [file, content] of Object.entries(files)) {
-        const full = path.join(env.localTemplatesDir, name, file);
+        const full = path.join(env.root, localPath, file);
         await mkdir(path.dirname(full), { recursive: true });
         await writeFile(full, content);
       }
@@ -69,7 +68,7 @@ export async function makeEnv(): Promise<TestEnv> {
       skillName: "io-intelligence",
       workspace: new GitWorkspaceManager({
         skillDir: env.skillDir,
-        localTemplatesDir: env.localTemplatesDir,
+        evalsRoot: env.root,
       }),
       // Each run gets a later timestamp, so run ids sort in call order.
       now: () => new Date((clock += 1000)),

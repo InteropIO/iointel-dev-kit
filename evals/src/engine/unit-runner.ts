@@ -29,12 +29,11 @@ export class UnitRunner {
     const adapter = this.deps.adapters[unit.tool]!;
     const skillInstallPath = `${adapter.skillsDir}/${this.deps.skillName}`;
     const workspace = await this.deps.workspace.prepare({
-      ...(unit.case.input.template
-        ? { template: unit.case.input.template }
+      ...(unit.case.input.baseProject
+        ? { baseProject: unit.case.input.baseProject }
         : {}),
       skillInstallPath,
       withSkill: unit.withSkill,
-      network: unit.case.network,
     });
     const box = workspace.box;
     let synced = false;
@@ -77,14 +76,12 @@ export class UnitRunner {
         transcriptFile,
         judgeInputFile,
       );
-      const network = await box.networkLog();
       return {
         ...record,
         ...(workspace.kept ? { workdir: box.hostWorkdir } : {}),
         ...(workspace.kept && box.isolation !== "host"
           ? { reopenCommand: `npm run eval:shell -- "${box.hostWorkdir}"` }
           : {}),
-        ...(network ? { network } : {}),
       };
     } finally {
       // A kept container workspace still gets its files when the run failed part-way.
@@ -130,7 +127,6 @@ export class UnitRunner {
         model: unit.model,
         workdir: box.workdir,
         skillInstallPath,
-        network: c.network !== false,
         box,
         maxTurns: c.maxTurns ?? limits.maxTurns,
         timeoutMs: c.timeoutMs ?? limits.timeoutMs,

@@ -109,23 +109,6 @@ describe("answer cases", () => {
       threshold: 1,
     });
   });
-
-  it("passes the network flag to the adapter (default on)", async () => {
-    const env = await makeEnv();
-    await env.writeCase(answer("online"));
-    await env.writeCase(answer("offline", { network: false }));
-    const adapter = fakeAdapter();
-
-    const report = await runEval(
-      env.options({ concurrency: 1 }),
-      env.deps({ adapters: { fake: adapter } }),
-    );
-
-    expect(adapter.calls.map((c) => c.network).sort()).toEqual([false, true]);
-    expect(report.cases.find((c) => c.caseId === "offline")!.network).toBe(
-      false,
-    );
-  });
 });
 
 describe("judge input file", () => {

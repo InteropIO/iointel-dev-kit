@@ -1,19 +1,15 @@
 {
-  "$comment": "Network allowlists for --isolation container. Container settings (limits, hardening) are in docker/compose.yaml. See README.md, 'Container isolation'.",
-  "network": {
-    "always": [
-      "api.anthropic.com",
-      "platform.claude.com",
-      "console.anthropic.com",
-      "api.openai.com",
-      "registry.npmjs.org"
-    ],
-    "allow": [
-      "github.com",
-      "codeload.github.com",
-      "objects.githubusercontent.com",
-      "raw.githubusercontent.com",
-      "docs-ai.interop.io"
-    ]
-  }
+  "$comment": "Network allowlist for --isolation container: the only hosts a container run may reach. Container settings (limits, hardening) are in docker/compose.yaml. See README.md, 'Container isolation'.",
+  "allow": [
+    "api.anthropic.com",
+    "platform.claude.com",
+    "console.anthropic.com",
+    "api.openai.com",
+    "registry.npmjs.org",
+    "github.com",
+    "codeload.github.com",
+    "objects.githubusercontent.com",
+    "raw.githubusercontent.com",
+    "docs-ai.interop.io"
+  ]
 }

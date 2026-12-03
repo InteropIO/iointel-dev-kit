@@ -76,7 +76,6 @@ export declare namespace Evals {
       readonly workdir: string;
       /** Where the skill under test is installed, relative to the workdir: <skillsDir>/<skill name>. */
       readonly skillInstallPath: string;
-      readonly network: boolean;
       readonly maxTurns: number;
       readonly timeoutMs: number;
       /** Where to start the agent's process; absent means directly on the host. */
@@ -172,16 +171,16 @@ export declare namespace Evals {
 
   /** The temp folder each run works in. */
   namespace Workspace {
-    /** An official template fetched by the skill's script, or a project copied from evals/templates/<name>. */
-    type Template = { readonly official: string } | { readonly local: string };
+    /** A project folder copied into the workdir; `localPath` is relative to the evals folder. */
+    interface BaseProject {
+      readonly localPath: string;
+    }
 
     interface PrepareOptions {
       /** Omitted: the run starts in an empty folder. */
-      readonly template?: Template;
+      readonly baseProject?: BaseProject;
       readonly skillInstallPath: string;
       readonly withSkill: boolean;
-      /** The case's network setting; enforced only where the box has a proxy. Default true. */
-      readonly network?: Cases.Network;
     }
 
     interface Prepared {
@@ -204,16 +203,6 @@ export declare namespace Evals {
       stop?(): Promise<void>;
       prepare(options: PrepareOptions): Promise<Prepared>;
     }
-
-    /**
-     * Fetches an official template into `target` (a box path). Runs on the host when given no box;
-     * a materializer that ignores the box only works for host runs.
-     */
-    type TemplateMaterializer = (
-      templateId: string,
-      target: string,
-      box?: Sandbox.Box,
-    ) => Promise<void>;
   }
 
   /** Shell commands run by task checks. */
@@ -257,13 +246,6 @@ export declare namespace Evals {
       readonly env: Readonly<Record<string, string | undefined>>;
     }
 
-    /** One host the run's processes asked the proxy for, with how often. */
-    interface NetworkRequest {
-      readonly host: string;
-      readonly allowed: boolean;
-      readonly count: number;
-    }
-
     /**
      * One run's box. Paths called "box paths" are as processes in the box see them; on the host
      * they are ordinary host paths, in a container they are POSIX paths inside it.
@@ -303,15 +285,8 @@ export declare namespace Evals {
       sync(): Promise<void>;
       /** Stops whatever spawn() started that is still running, e.g. an agent that timed out. */
       stopProcesses(): Promise<void>;
-      /** Hosts requested through the proxy so far; undefined when the box has no proxy. */
-      networkLog(): Promise<readonly NetworkRequest[] | undefined>;
       /** Removes the box (keeping hostWorkdir when kept). */
       close(): Promise<void>;
-    }
-
-    interface OpenOptions {
-      /** What this run may reach; ignored by the host box. */
-      readonly network: Cases.Network;
     }
 
     /** Opens one box per run. start/stop bracket an eval run (e.g. a shared proxy). */
@@ -320,20 +295,13 @@ export declare namespace Evals {
       /** Problems that stop the run before anything starts (e.g. Docker not running). */
       start?(tools: readonly string[]): Promise<void>;
       stop?(): Promise<void>;
-      open(options: OpenOptions): Promise<Box>;
+      open(): Promise<Box>;
     }
   }
 
   /** Case files, after validation and defaults. */
   namespace Cases {
     type Kind = "trigger" | "answer" | "task";
-
-    /**
-     * What the agent may reach. true: the global allowlist (isolation.json). false: only the model
-     * APIs and the npm registry. { allow }: the global allowlist plus these hosts. Enforced by the
-     * proxy in container runs; on the host, anything but false means open.
-     */
-    type Network = boolean | { readonly allow: readonly string[] };
 
     /** A substring, or a regex written as "/pattern/flags". */
     type Matcher = string;
@@ -349,7 +317,7 @@ export declare namespace Evals {
     /** What the agent gets: the prompt, and the project it starts in (an empty folder when omitted). */
     interface Input {
       readonly prompt: string;
-      readonly template?: Workspace.Template;
+      readonly baseProject?: Workspace.BaseProject;
       /**
        * What the user answers when the agent asks a question (AskUserQuestion). Every question gets
        * this reply. Without it, questions come back unanswered.
@@ -410,7 +378,6 @@ export declare namespace Evals {
       /** Free-text note for humans (where the case came from, what it expects). Ignored by the engine. */
       readonly note?: string;
       readonly targets: readonly string[];
-      readonly network: Cases.Network;
       readonly repeat?: number;
       /** Fraction of runs that must pass, 0..1. */
       readonly passThreshold?: number;
@@ -530,8 +497,6 @@ export declare namespace Evals {
       readonly judgeTranscriptTrimmed?: true;
       /** Absolute path of the run's workspace, set only when it was kept (--keep-workdirs). */
       readonly workdir?: string;
-      /** Hosts the run asked the egress proxy for, blocked ones first. Container runs only. */
-      readonly network?: readonly Sandbox.NetworkRequest[];
       /** How to reopen a kept container workspace in the same isolation (npm run eval:shell -- …). */
       readonly reopenCommand?: string;
     }
@@ -543,7 +508,6 @@ export declare namespace Evals {
       /** The message sent to the agent, and the simulated user reply when the case has one. */
       readonly prompt: string;
       readonly reply?: string;
-      readonly network: Cases.Network;
       /** null when every run was skipped. */
       readonly pass: boolean | null;
       readonly threshold: number;
@@ -656,8 +620,8 @@ export declare namespace Evals {
     }
 
     interface File {
-      readonly version: 2;
-      readonly run: {
+      /** The whole eval invocation (every case it ran), not one agent session: those are cases[].runs[]. */
+      readonly caseRun: {
         readonly id: string;
         readonly startedAt: string;
         readonly finishedAt: string;
@@ -716,7 +680,6 @@ export declare namespace Evals {
       readonly rubricThreshold: number | null;
       readonly ran: number;
       readonly skipped: number;
-      readonly network: Cases.Network;
       readonly costUsd: number;
       /** Against the reference run or baseline; absent when there is none. */
       readonly change?: {
@@ -768,6 +731,8 @@ export declare namespace Evals {
         readonly results: readonly Checks.Result[];
       };
       readonly judge?: {
+        /** Whether the run meets the rubric: score at or above rubricThreshold and no critical line failed. */
+        readonly verdict: "pass" | "fail";
         /** Share of graded, counted (non-"report") lines that passed. */
         readonly score: number | null;
         readonly results: readonly {
@@ -786,8 +751,6 @@ export declare namespace Evals {
         /** The command that reopens the kept workspace in a runner container (container runs). */
         readonly reopen?: string;
       };
-      /** Hosts requested through the egress proxy (container runs), blocked ones first. */
-      readonly network?: readonly Sandbox.NetworkRequest[];
       /** Key steps the agent took; absent when the agent did not run to completion. */
       readonly flow?: readonly Flow.Step[];
     }
